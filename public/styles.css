@@ -504,6 +504,44 @@ kbd {
   text-align: right;
 }
 
+.shift-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.shift-label,
+.shift-unit {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.shift-input {
+  width: 58px;
+  padding: 4px 6px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.shift-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(91, 140, 255, 0.22);
+}
+
+.shift-input:disabled {
+  opacity: 0.45;
+}
+
 /* Timeline Viewport & Filmstrip */
 .timeline-viewport {
   position: relative;

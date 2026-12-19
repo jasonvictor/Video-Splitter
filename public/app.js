@@ -53,6 +53,9 @@
     thumbStatusLabel: document.getElementById('thumbStatusLabel'),
     zoomSlider: document.getElementById('zoomSlider'),
     zoomValue: document.getElementById('zoomValue'),
+    shiftMinusBtn: document.getElementById('shiftMinusBtn'),
+    shiftAmountInput: document.getElementById('shiftAmountInput'),
+    shiftPlusBtn: document.getElementById('shiftPlusBtn'),
     clearSplicesBtn: document.getElementById('clearSplicesBtn'),
     timelineViewport: document.getElementById('timelineViewport'),
     timelineTrack: document.getElementById('timelineTrack'),
@@ -379,6 +382,35 @@
     renderSegments();
   }
 
+  function shiftAllSplices(deltaSec) {
+    if (!state.video || state.splices.length === 0) return;
+    if (!Number.isFinite(deltaSec) || deltaSec === 0) return;
+
+    const dur = state.video.duration;
+    const minT = 0.2;
+    const maxT = Math.max(minT, dur - 0.2);
+
+    const shifted = state.splices
+      .map((t) => Math.max(minT, Math.min(maxT, t + deltaSec)))
+      .sort((a, b) => a - b);
+
+    // Deduplicate any splices that collided at the start/end boundary
+    const deduped = [];
+    for (const t of shifted) {
+      if (deduped.length === 0 || t - deduped[deduped.length - 1] >= 0.25) {
+        deduped.push(t);
+      }
+    }
+
+    state.splices = deduped;
+    state.splitJob = null;
+    renderTimelineOverlays();
+    renderSegments();
+
+    const sign = deltaSec > 0 ? '+' : '';
+    showBanner(`Shifted ${deduped.length} splice ${deduped.length === 1 ? 'point' : 'points'} by ${sign}${deltaSec}s.`, 'info');
+  }
+
   function clearAllSplices() {
     if (state.splices.length === 0) return;
     const count = state.splices.length;
@@ -518,7 +550,11 @@
     const ignoredCount = segments.length - exportCount;
     const ignoredText = ignoredCount > 0 ? ` (${ignoredCount} ignored)` : '';
     el.spliceCountLabel.textContent = `${state.splices.length} ${state.splices.length === 1 ? 'splice' : 'splices'} · ${exportCount} ${exportCount === 1 ? 'file' : 'files'}${ignoredText}`;
-    el.clearSplicesBtn.disabled = state.splices.length === 0;
+    const hasSplices = state.splices.length > 0;
+    el.clearSplicesBtn.disabled = !hasSplices;
+    el.shiftMinusBtn.disabled = !hasSplices;
+    el.shiftAmountInput.disabled = !hasSplices;
+    el.shiftPlusBtn.disabled = !hasSplices;
   }
 
   function renderSegments() {
@@ -1052,6 +1088,14 @@
   });
 
   el.spliceBtn.addEventListener('click', () => addSpliceAt(state.currentTime));
+  el.shiftMinusBtn.addEventListener('click', () => {
+    const amount = Math.abs(parseFloat(el.shiftAmountInput.value));
+    if (Number.isFinite(amount) && amount > 0) shiftAllSplices(-amount);
+  });
+  el.shiftPlusBtn.addEventListener('click', () => {
+    const amount = Math.abs(parseFloat(el.shiftAmountInput.value));
+    if (Number.isFinite(amount) && amount > 0) shiftAllSplices(amount);
+  });
   el.clearSplicesBtn.addEventListener('click', clearAllSplices);
 
   // Naming & Track list events
