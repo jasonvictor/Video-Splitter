@@ -2,6 +2,7 @@
   "name": "video-splitter",
   "version": "1.0.0",
   "description": "Local application for splitting large videos (up to 3+ hours) into named tracks using an interactive thumbnail timeline.",
+  "license": "Apache-2.0",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
