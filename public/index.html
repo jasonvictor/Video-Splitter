@@ -118,6 +118,22 @@
             </div>
 
             <div class="transport-right">
+              <div class="step-group" role="group" aria-label="Splice navigation">
+                <button id="prevSpliceBtn" class="btn btn-secondary btn-sm" type="button" disabled title="Jump to previous splice ([)" aria-label="Previous splice">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="5" y1="5" x2="5" y2="19"></line>
+                    <polygon points="19,5 9,12 19,19" fill="currentColor" stroke="none"></polygon>
+                  </svg>
+                  Prev
+                </button>
+                <button id="nextSpliceBtn" class="btn btn-secondary btn-sm" type="button" disabled title="Jump to next splice (])" aria-label="Next splice">
+                  Next
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="5,5 15,12 5,19" fill="currentColor" stroke="none"></polygon>
+                    <line x1="19" y1="5" x2="19" y2="19"></line>
+                  </svg>
+                </button>
+              </div>
               <button id="spliceBtn" class="btn btn-splice" type="button" disabled title="Add splice point at current time (S)">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <circle cx="6" cy="6" r="3"></circle>

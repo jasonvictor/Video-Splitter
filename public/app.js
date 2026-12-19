@@ -50,6 +50,8 @@
     speedSelect: document.getElementById('speedSelect'),
     currentTimeLabel: document.getElementById('currentTimeLabel'),
     durationLabel: document.getElementById('durationLabel'),
+    prevSpliceBtn: document.getElementById('prevSpliceBtn'),
+    nextSpliceBtn: document.getElementById('nextSpliceBtn'),
     spliceBtn: document.getElementById('spliceBtn'),
     thumbStatusLabel: document.getElementById('thumbStatusLabel'),
     zoomSlider: document.getElementById('zoomSlider'),
@@ -317,6 +319,7 @@
 
     const pct = state.video.duration > 0 ? (clamped / state.video.duration) * 100 : 0;
     el.playhead.style.left = `${pct}%`;
+    updateSpliceNavButtons();
 
     if (seekPlayer) {
       if (state.useFallbackFrames) {
@@ -360,6 +363,41 @@
   }
 
   // --- Splice Management ---
+  function updateSpliceNavButtons() {
+    if (!state.video || state.splices.length === 0) {
+      el.prevSpliceBtn.disabled = true;
+      el.nextSpliceBtn.disabled = true;
+      return;
+    }
+    const eps = 0.2;
+    const hasPrev = state.splices.some((t) => t < state.currentTime - eps);
+    const hasNext = state.splices.some((t) => t > state.currentTime + eps);
+    el.prevSpliceBtn.disabled = !hasPrev;
+    el.nextSpliceBtn.disabled = !hasNext;
+  }
+
+  function jumpToPreviousSplice() {
+    if (!state.video || state.splices.length === 0) return;
+    const eps = 0.2;
+    for (let i = state.splices.length - 1; i >= 0; i--) {
+      if (state.splices[i] < state.currentTime - eps) {
+        setPlayheadTime(state.splices[i], true);
+        return;
+      }
+    }
+  }
+
+  function jumpToNextSplice() {
+    if (!state.video || state.splices.length === 0) return;
+    const eps = 0.2;
+    for (let i = 0; i < state.splices.length; i++) {
+      if (state.splices[i] > state.currentTime + eps) {
+        setPlayheadTime(state.splices[i], true);
+        return;
+      }
+    }
+  }
+
   function addSpliceAt(timeSec) {
     if (!state.video) return;
     const dur = state.video.duration;
@@ -570,6 +608,7 @@
     el.shiftMinusBtn.disabled = !hasSplices;
     el.shiftAmountInput.disabled = !hasSplices;
     el.shiftPlusBtn.disabled = !hasSplices;
+    updateSpliceNavButtons();
   }
 
   function renderSegments() {
@@ -1119,6 +1158,8 @@
     return amount;
   }
 
+  el.prevSpliceBtn.addEventListener('click', jumpToPreviousSplice);
+  el.nextSpliceBtn.addEventListener('click', jumpToNextSplice);
   el.spliceBtn.addEventListener('click', () => addSpliceAt(state.currentTime));
   el.shiftMinusBtn.addEventListener('click', () => {
     const amount = readShiftAmount();
@@ -1211,6 +1252,12 @@
       e.preventDefault();
       const frame = state.video.fps ? 1 / state.video.fps : 1 / 30;
       setPlayheadTime(state.currentTime + frame, true);
+    } else if (e.key === '[') {
+      e.preventDefault();
+      jumpToPreviousSplice();
+    } else if (e.key === ']') {
+      e.preventDefault();
+      jumpToNextSplice();
     }
   });
 
