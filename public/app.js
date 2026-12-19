@@ -40,6 +40,9 @@
     outputDirInput: document.getElementById('outputDirInput'),
     browseOutputBtn: document.getElementById('browseOutputBtn'),
     openOutputBtn: document.getElementById('openOutputBtn'),
+    importSettingsBtn: document.getElementById('importSettingsBtn'),
+    exportSettingsBtn: document.getElementById('exportSettingsBtn'),
+    importSettingsFileInput: document.getElementById('importSettingsFileInput'),
     statusBanner: document.getElementById('statusBanner'),
     videoMetaBar: document.getElementById('videoMetaBar'),
     videoPlayer: document.getElementById('videoPlayer'),
@@ -887,8 +890,10 @@
       startThumbnails(info);
       startWaveform(info);
       showBanner(`Loaded "${info.name}" (${formatTime(info.duration, false)}). Scrub the timeline and click Splice Here to mark cuts.`, 'success');
+      return true;
     } catch (err) {
       showBanner(`Failed to load video: ${err.message}`, 'error');
+      return false;
     } finally {
       el.loadSourceBtn.disabled = false;
     }
@@ -1213,6 +1218,224 @@
     showBanner(`Exported timecodes & track list as "${filename}".`, 'success');
   }
 
+  // --- Full Project / Settings JSON Export & Import ---
+  function buildSettingsExportObject() {
+    const segments = getSegments();
+    const shiftVal = parseFloat(el.shiftAmountInput.value);
+
+    return {
+      app: 'video-splitter',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      sourcePath: state.video ? state.video.path : el.sourcePathInput.value.trim(),
+      outputDir: el.outputDirInput.value.trim(),
+      naming: {
+        prefix: el.prefixInput.value,
+        convention: el.conventionSelect.value,
+        customTemplate: el.customTemplateInput.value,
+        padding: el.paddingSelect.value,
+        spaceHandling: el.spaceHandlingSelect.value,
+      },
+      trackList: {
+        rawText: el.trackListInput.value,
+        stripLeadingNumbers: el.stripLeadingNumbersCheckbox.checked,
+        manualOverrides: { ...state.manualTrackOverrides },
+      },
+      splices: [...state.splices],
+      segments: segments.map((s) => ({
+        index: s.index,
+        exportIndex: s.exportIndex,
+        start: s.start,
+        end: s.end,
+        duration: s.duration,
+        startTimecode: formatTime(s.start, true),
+        endTimecode: formatTime(s.end, true),
+        ignored: s.ignored,
+        trackName: s.trackName,
+        filename: s.filename,
+      })),
+      options: {
+        ignoreFirst: el.ignoreFirstCheckbox.checked,
+        ignoreLast: el.ignoreLastCheckbox.checked,
+        accurateCut: el.accurateCutCheckbox.checked,
+        overwrite: el.overwriteCheckbox.checked,
+      },
+      timeline: {
+        zoom: state.zoom,
+        shiftAmount: Number.isFinite(shiftVal) && shiftVal > 0 ? shiftVal : 1,
+      },
+    };
+  }
+
+  function exportSettingsJson() {
+    const payload = buildSettingsExportObject();
+    const prefix = sanitizeFilenamePart(el.prefixInput.value);
+    const sourceStem = state.video
+      ? sanitizeFilenamePart(state.video.name.replace(/\.[^.]+$/, ''))
+      : 'video-splitter';
+    const filename = `${prefix || sourceStem}-settings.json`;
+    const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showBanner(`Exported settings JSON as "${filename}".`, 'success');
+  }
+
+  function applySelectIfValid(selectEl, value) {
+    if (value === undefined || value === null) return;
+    const strVal = String(value);
+    const hasOption = Array.from(selectEl.options || []).some((opt) => opt.value === strVal);
+    if (hasOption) selectEl.value = strVal;
+  }
+
+  async function importSettingsObject(data) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('Settings file must contain a JSON object.');
+    }
+
+    // 1. Load source video first if provided and different from currently loaded video
+    let sourceWarning = null;
+    if (typeof data.sourcePath === 'string' && data.sourcePath.trim()) {
+      const targetPath = data.sourcePath.trim();
+      if (!state.video || state.video.path !== targetPath) {
+        const loaded = await loadSourceVideo(targetPath);
+        if (!loaded) {
+          sourceWarning = `Source video could not be loaded from "${targetPath}" (settings were still restored).`;
+        }
+      }
+    }
+
+    // 2. Restore output directory
+    if (typeof data.outputDir === 'string') {
+      const trimmedOut = data.outputDir.trim();
+      el.outputDirInput.value = trimmedOut;
+      state.outputDirManuallySet = trimmedOut.length > 0;
+    }
+
+    // 3. Restore naming convention settings
+    if (data.naming && typeof data.naming === 'object') {
+      if (typeof data.naming.prefix === 'string') {
+        el.prefixInput.value = data.naming.prefix;
+      }
+      applySelectIfValid(el.conventionSelect, data.naming.convention);
+      if (typeof data.naming.customTemplate === 'string') {
+        el.customTemplateInput.value = data.naming.customTemplate;
+      }
+      el.customTemplateField.classList.toggle('hidden', el.conventionSelect.value !== 'custom');
+      applySelectIfValid(el.paddingSelect, data.naming.padding);
+      applySelectIfValid(el.spaceHandlingSelect, data.naming.spaceHandling);
+    }
+
+    // 4. Restore options
+    if (data.options && typeof data.options === 'object') {
+      if (typeof data.options.ignoreFirst === 'boolean') {
+        el.ignoreFirstCheckbox.checked = data.options.ignoreFirst;
+      }
+      if (typeof data.options.ignoreLast === 'boolean') {
+        el.ignoreLastCheckbox.checked = data.options.ignoreLast;
+      }
+      if (typeof data.options.accurateCut === 'boolean') {
+        el.accurateCutCheckbox.checked = data.options.accurateCut;
+      }
+      if (typeof data.options.overwrite === 'boolean') {
+        el.overwriteCheckbox.checked = data.options.overwrite;
+      }
+    }
+
+    // 5. Restore track list & manual overrides
+    if (data.trackList && typeof data.trackList === 'object') {
+      if (typeof data.trackList.rawText === 'string') {
+        el.trackListInput.value = data.trackList.rawText;
+      }
+      if (typeof data.trackList.stripLeadingNumbers === 'boolean') {
+        el.stripLeadingNumbersCheckbox.checked = data.trackList.stripLeadingNumbers;
+      }
+      if (data.trackList.manualOverrides && typeof data.trackList.manualOverrides === 'object') {
+        const cleaned = {};
+        for (const [k, v] of Object.entries(data.trackList.manualOverrides)) {
+          if (typeof v === 'string') cleaned[k] = v;
+        }
+        state.manualTrackOverrides = cleaned;
+      } else {
+        state.manualTrackOverrides = {};
+      }
+    }
+
+    // 6. Restore splice points (clamped to loaded video duration if a video is loaded)
+    if (Array.isArray(data.splices)) {
+      const validSplices = data.splices
+        .map((n) => Number(n))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      if (state.video) {
+        const dur = state.video.duration;
+        const clamped = validSplices
+          .filter((t) => t > 0.2 && t < dur - 0.2)
+          .sort((a, b) => a - b);
+        const deduped = [];
+        for (const t of clamped) {
+          if (deduped.length === 0 || t - deduped[deduped.length - 1] >= 0.25) {
+            deduped.push(t);
+          }
+        }
+        state.splices = deduped;
+      } else {
+        state.splices = [...new Set(validSplices)].sort((a, b) => a - b);
+      }
+    }
+
+    // 7. Restore timeline zoom & shift amount
+    if (data.timeline && typeof data.timeline === 'object') {
+      const z = parseFloat(data.timeline.zoom);
+      if (Number.isFinite(z) && z >= 1 && z <= 20) {
+        state.zoom = z;
+        el.zoomSlider.value = String(z);
+        el.zoomValue.textContent = `${z}x`;
+        el.timelineTrack.style.width = `${z * 100}%`;
+      }
+      const sh = parseFloat(data.timeline.shiftAmount);
+      if (Number.isFinite(sh) && sh > 0) {
+        el.shiftAmountInput.value = String(sh);
+      }
+    }
+
+    state.splitJob = null;
+    parseTrackList();
+    updateFilenamePreview();
+    renderTimeRuler();
+    renderWaveform();
+    renderSegments();
+
+    if (sourceWarning) {
+      showBanner(sourceWarning, 'error');
+    } else {
+      const spliceCount = state.splices.length;
+      showBanner(
+        `Imported settings (${spliceCount} splice ${spliceCount === 1 ? 'point' : 'points'}, ${state.trackNames.length} ${state.trackNames.length === 1 ? 'track' : 'tracks'}).`,
+        'success'
+      );
+    }
+  }
+
+  async function handleImportSettingsFile(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      await importSettingsObject(parsed);
+    } catch (err) {
+      showBanner(`Failed to import settings JSON: ${err.message}`, 'error');
+    } finally {
+      el.importSettingsFileInput.value = '';
+    }
+  }
+
   // --- Event Wiring ---
   async function browseSourceFile() {
     try {
@@ -1373,6 +1596,12 @@
   el.cancelSplitBtn.addEventListener('click', cancelSplit);
   el.copyTracklistBtn.addEventListener('click', copyTracklistExport);
   el.exportTracklistBtn.addEventListener('click', downloadTracklistExport);
+  el.exportSettingsBtn.addEventListener('click', exportSettingsJson);
+  el.importSettingsBtn.addEventListener('click', () => el.importSettingsFileInput.click());
+  el.importSettingsFileInput.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    handleImportSettingsFile(file);
+  });
 
   // Keyboard shortcuts (ignored when typing in inputs/textareas)
   window.addEventListener('keydown', (e) => {

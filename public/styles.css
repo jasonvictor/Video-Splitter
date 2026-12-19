@@ -95,15 +95,21 @@ body {
 
 .io-controls {
   display: flex;
+  flex-wrap: wrap;
   flex: 1;
   gap: 14px;
   min-width: 320px;
-  max-width: 980px;
+  max-width: 1120px;
 }
 
 .io-group {
   flex: 1;
   min-width: 240px;
+}
+
+.io-group-compact {
+  flex: 0 0 auto;
+  min-width: auto;
 }
 
 .io-group label {
