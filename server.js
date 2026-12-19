@@ -226,6 +226,7 @@ async function probeVideo(filePath) {
     path: resolved,
     name: path.basename(resolved),
     extension: ext,
+    defaultOutputDir: path.join(path.dirname(resolved), 'output'),
     hash,
     size: stat.size,
     duration,
@@ -467,7 +468,7 @@ function startSplitJob({ sourcePath, outputDir, segments, mode, overwrite }) {
   }
   const resolvedOutDir = outputDir && outputDir.trim()
     ? path.resolve(outputDir.trim())
-    : DEFAULT_OUTPUT_DIR;
+    : path.join(path.dirname(resolvedSource), 'output');
   fs.mkdirSync(resolvedOutDir, { recursive: true });
 
   const sourceExt = path.extname(resolvedSource) || '.mp4';

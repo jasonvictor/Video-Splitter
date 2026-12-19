@@ -16,6 +16,7 @@
     draggingSpliceIndex: -1,
     useFallbackFrames: false,
     frameDebounceTimer: null,
+    outputDirManuallySet: false,
   };
 
   const SEGMENT_COLORS = [
@@ -793,6 +794,9 @@
       el.exportProgressBox.classList.add('hidden');
 
       el.sourcePathInput.value = info.path;
+      if (info.defaultOutputDir && (!state.outputDirManuallySet || !el.outputDirInput.value.trim())) {
+        el.outputDirInput.value = info.defaultOutputDir;
+      }
       el.emptyState.classList.add('hidden');
       el.fallbackFrame.classList.add('hidden');
       el.fallbackNotice.classList.add('hidden');
@@ -1047,6 +1051,7 @@
       });
       if (res.path) {
         el.outputDirInput.value = res.path;
+        state.outputDirManuallySet = true;
       }
     } catch (err) {
       showBanner(err.message, 'error');
@@ -1063,6 +1068,9 @@
   });
 
   el.browseOutputBtn.addEventListener('click', browseOutputFolder);
+  el.outputDirInput.addEventListener('input', () => {
+    state.outputDirManuallySet = el.outputDirInput.value.trim().length > 0;
+  });
   el.openOutputBtn.addEventListener('click', async () => {
     try {
       await api('/api/open-folder', {
@@ -1214,7 +1222,6 @@
   async function init() {
     try {
       const cfg = await api('/api/config');
-      el.outputDirInput.value = cfg.defaultOutputDir;
       if (cfg.ffmpeg && cfg.ffmpeg.available) {
         el.ffmpegBadge.textContent = 'FFmpeg ready · Lossless format-preserving split';
       } else {
