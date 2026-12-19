@@ -89,6 +89,8 @@
     exportProgressFill: document.getElementById('exportProgressFill'),
     splitVideoBtn: document.getElementById('splitVideoBtn'),
     cancelSplitBtn: document.getElementById('cancelSplitBtn'),
+    confirmClearDialog: document.getElementById('confirmClearDialog'),
+    confirmClearMessage: document.getElementById('confirmClearMessage'),
   };
 
   // --- Utilities ---
@@ -378,11 +380,21 @@
   }
 
   function clearAllSplices() {
-    state.splices = [];
-    state.manualTrackOverrides = {};
-    renderTimelineOverlays();
-    renderSegments();
+    if (state.splices.length === 0) return;
+    const count = state.splices.length;
+    el.confirmClearMessage.textContent = `Are you sure you want to remove all ${count} splice ${count === 1 ? 'point' : 'points'}? This cannot be undone.`;
+    el.confirmClearDialog.showModal();
   }
+
+  el.confirmClearDialog.addEventListener('close', () => {
+    if (el.confirmClearDialog.returnValue === 'confirm') {
+      state.splices = [];
+      state.manualTrackOverrides = {};
+      state.splitJob = null;
+      renderTimelineOverlays();
+      renderSegments();
+    }
+  });
 
   // --- Timeline Rendering ---
   function renderTimeRuler() {
