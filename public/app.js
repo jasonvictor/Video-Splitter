@@ -390,8 +390,14 @@
     const minT = 0.2;
     const maxT = Math.max(minT, dur - 0.2);
 
+    let clampedCount = 0;
     const shifted = state.splices
-      .map((t) => Math.max(minT, Math.min(maxT, t + deltaSec)))
+      .map((t) => {
+        const raw = Math.round((t + deltaSec) * 1000) / 1000;
+        const clamped = Math.max(minT, Math.min(maxT, raw));
+        if (clamped !== raw) clampedCount++;
+        return clamped;
+      })
       .sort((a, b) => a - b);
 
     // Deduplicate any splices that collided at the start/end boundary
@@ -401,6 +407,7 @@
         deduped.push(t);
       }
     }
+    const droppedCount = shifted.length - deduped.length;
 
     state.splices = deduped;
     state.splitJob = null;
@@ -408,7 +415,14 @@
     renderSegments();
 
     const sign = deltaSec > 0 ? '+' : '';
-    showBanner(`Shifted ${deduped.length} splice ${deduped.length === 1 ? 'point' : 'points'} by ${sign}${deltaSec}s.`, 'info');
+    const notes = [];
+    if (clampedCount > 0) notes.push(`${clampedCount} clamped to video bounds`);
+    if (droppedCount > 0) notes.push(`${droppedCount} merged at boundary`);
+    const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+    showBanner(
+      `Shifted ${deduped.length} splice ${deduped.length === 1 ? 'point' : 'points'} by ${sign}${deltaSec}s${suffix}.`,
+      notes.length > 0 ? 'error' : 'info'
+    );
   }
 
   function clearAllSplices() {
@@ -1087,14 +1101,24 @@
     });
   });
 
+  function readShiftAmount() {
+    const raw = el.shiftAmountInput.value.trim();
+    const amount = Math.abs(parseFloat(raw));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      showBanner('Enter a shift amount greater than 0 seconds.', 'error');
+      return null;
+    }
+    return amount;
+  }
+
   el.spliceBtn.addEventListener('click', () => addSpliceAt(state.currentTime));
   el.shiftMinusBtn.addEventListener('click', () => {
-    const amount = Math.abs(parseFloat(el.shiftAmountInput.value));
-    if (Number.isFinite(amount) && amount > 0) shiftAllSplices(-amount);
+    const amount = readShiftAmount();
+    if (amount !== null) shiftAllSplices(-amount);
   });
   el.shiftPlusBtn.addEventListener('click', () => {
-    const amount = Math.abs(parseFloat(el.shiftAmountInput.value));
-    if (Number.isFinite(amount) && amount > 0) shiftAllSplices(amount);
+    const amount = readShiftAmount();
+    if (amount !== null) shiftAllSplices(amount);
   });
   el.clearSplicesBtn.addEventListener('click', clearAllSplices);
 

@@ -521,7 +521,7 @@ kbd {
 }
 
 .shift-input {
-  width: 58px;
+  width: 66px;
   padding: 4px 6px;
   text-align: right;
   font-family: var(--font-mono);
