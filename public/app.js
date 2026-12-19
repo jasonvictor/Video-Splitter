@@ -1,0 +1,1032 @@
+(() => {
+  // Application state
+  const state = {
+    video: null, // { path, name, extension, hash, size, duration, width, height, fps, videoCodec, audioCodec, browserPlayable }
+    currentTime: 0,
+    splices: [], // sorted array of cut timestamps in seconds (strictly inside (0, duration))
+    trackNames: [], // parsed from textarea
+    manualTrackOverrides: {}, // index -> custom edited name
+    detectedTimestamps: [], // [{ time, name }] when pasted tracklist includes timestamps
+    thumbJob: null,
+    thumbPollTimer: null,
+    splitJob: null,
+    splitPollTimer: null,
+    zoom: 1,
+    isScrubbing: false,
+    draggingSpliceIndex: -1,
+    useFallbackFrames: false,
+    frameDebounceTimer: null,
+  };
+
+  const SEGMENT_COLORS = [
+    'rgba(91, 140, 255, 0.34)',
+    'rgba(16, 185, 129, 0.34)',
+    'rgba(168, 85, 247, 0.34)',
+    'rgba(245, 158, 11, 0.34)',
+    'rgba(236, 72, 153, 0.34)',
+    'rgba(6, 182, 212, 0.34)',
+  ];
+
+  // DOM refs
+  const el = {
+    ffmpegBadge: document.getElementById('ffmpegBadge'),
+    sourcePathInput: document.getElementById('sourcePathInput'),
+    browseSourceBtn: document.getElementById('browseSourceBtn'),
+    loadSourceBtn: document.getElementById('loadSourceBtn'),
+    emptyBrowseBtn: document.getElementById('emptyBrowseBtn'),
+    outputDirInput: document.getElementById('outputDirInput'),
+    browseOutputBtn: document.getElementById('browseOutputBtn'),
+    openOutputBtn: document.getElementById('openOutputBtn'),
+    statusBanner: document.getElementById('statusBanner'),
+    videoMetaBar: document.getElementById('videoMetaBar'),
+    videoPlayer: document.getElementById('videoPlayer'),
+    fallbackFrame: document.getElementById('fallbackFrame'),
+    fallbackNotice: document.getElementById('fallbackNotice'),
+    emptyState: document.getElementById('emptyState'),
+    playPauseBtn: document.getElementById('playPauseBtn'),
+    playIcon: document.getElementById('playIcon'),
+    pauseIcon: document.getElementById('pauseIcon'),
+    speedSelect: document.getElementById('speedSelect'),
+    currentTimeLabel: document.getElementById('currentTimeLabel'),
+    durationLabel: document.getElementById('durationLabel'),
+    spliceBtn: document.getElementById('spliceBtn'),
+    thumbStatusLabel: document.getElementById('thumbStatusLabel'),
+    zoomSlider: document.getElementById('zoomSlider'),
+    zoomValue: document.getElementById('zoomValue'),
+    clearSplicesBtn: document.getElementById('clearSplicesBtn'),
+    timelineViewport: document.getElementById('timelineViewport'),
+    timelineTrack: document.getElementById('timelineTrack'),
+    timeRuler: document.getElementById('timeRuler'),
+    filmstrip: document.getElementById('filmstrip'),
+    segmentsOverlay: document.getElementById('segmentsOverlay'),
+    markersLayer: document.getElementById('markersLayer'),
+    hoverIndicator: document.getElementById('hoverIndicator'),
+    hoverTooltip: document.getElementById('hoverTooltip'),
+    playhead: document.getElementById('playhead'),
+    spliceCountLabel: document.getElementById('spliceCountLabel'),
+    prefixInput: document.getElementById('prefixInput'),
+    conventionSelect: document.getElementById('conventionSelect'),
+    customTemplateField: document.getElementById('customTemplateField'),
+    customTemplateInput: document.getElementById('customTemplateInput'),
+    paddingSelect: document.getElementById('paddingSelect'),
+    spaceHandlingSelect: document.getElementById('spaceHandlingSelect'),
+    filenamePreview: document.getElementById('filenamePreview'),
+    trackListInput: document.getElementById('trackListInput'),
+    trackCountBadge: document.getElementById('trackCountBadge'),
+    stripLeadingNumbersCheckbox: document.getElementById('stripLeadingNumbersCheckbox'),
+    importTimestampsBtn: document.getElementById('importTimestampsBtn'),
+    segmentCountBadge: document.getElementById('segmentCountBadge'),
+    segmentsList: document.getElementById('segmentsList'),
+    accurateCutCheckbox: document.getElementById('accurateCutCheckbox'),
+    overwriteCheckbox: document.getElementById('overwriteCheckbox'),
+    exportProgressBox: document.getElementById('exportProgressBox'),
+    exportProgressLabel: document.getElementById('exportProgressLabel'),
+    exportProgressPct: document.getElementById('exportProgressPct'),
+    exportProgressFill: document.getElementById('exportProgressFill'),
+    splitVideoBtn: document.getElementById('splitVideoBtn'),
+    cancelSplitBtn: document.getElementById('cancelSplitBtn'),
+  };
+
+  // --- Utilities ---
+  function formatTime(sec, includeTenths = true) {
+    if (!Number.isFinite(sec) || sec < 0) sec = 0;
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = Math.floor(sec % 60);
+    const tenths = Math.floor((sec % 1) * 10);
+    const base = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    return includeTenths ? `${base}.${tenths}` : base;
+  }
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    const val = bytes / Math.pow(1024, exp);
+    return `${val.toFixed(exp >= 2 ? 2 : 0)} ${units[exp]}`;
+  }
+
+  function sanitizeFilenamePart(text) {
+    return String(text || '')
+      .replace(/[\/\\:*?"<>|]/g, '-')
+      .replace(/[\x00-\x1f\x7f]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function showBanner(message, type = 'info') {
+    el.statusBanner.textContent = message;
+    el.statusBanner.className = `status-banner ${type}`;
+  }
+
+  function hideBanner() {
+    el.statusBanner.className = 'status-banner hidden';
+  }
+
+  async function api(url, options = {}) {
+    const res = await fetch(url, {
+      headers: { 'Content-Type': 'application/json' },
+      ...options,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  }
+
+  // --- Track list parsing ---
+  function parseTimestampToken(token) {
+    const parts = token.split(':').map((p) => parseFloat(p));
+    if (parts.some((n) => !Number.isFinite(n))) return null;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return null;
+  }
+
+  function parseTrackList() {
+    const rawLines = el.trackListInput.value.split(/\r?\n/);
+    const stripLeading = el.stripLeadingNumbersCheckbox.checked;
+    const tracks = [];
+    const timestamps = [];
+
+    for (const rawLine of rawLines) {
+      let line = rawLine.trim();
+      if (!line) continue;
+
+      // Detect optional timestamp at start of line, e.g. "00:14:20 Song Name" or "[1:02:10] - Song Name"
+      const tsMatch = line.match(/^\[?(\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?)\]?\s*(?:[-–—:|]\s*)?(.*)$/);
+      let parsedTs = null;
+      if (tsMatch) {
+        parsedTs = parseTimestampToken(tsMatch[1]);
+        const rest = tsMatch[2].trim();
+        if (rest) {
+          line = rest;
+        }
+      }
+
+      if (stripLeading) {
+        // Strip patterns like "01. ", "1) ", "01 - ", "- ", "• "
+        line = line.replace(/^(?:\d{1,3}\s*[\.\)\-–—:]\s*|[•\-\*]\s+)/, '').trim();
+      }
+
+      const name = line || `Track ${tracks.length + 1}`;
+      tracks.push(name);
+      if (parsedTs !== null) {
+        timestamps.push({ time: parsedTs, name });
+      }
+    }
+
+    state.trackNames = tracks;
+    state.detectedTimestamps = timestamps;
+    el.trackCountBadge.textContent = `${tracks.length} ${tracks.length === 1 ? 'track' : 'tracks'}`;
+
+    if (timestamps.length >= 2 && state.video) {
+      el.importTimestampsBtn.classList.remove('hidden');
+      el.importTimestampsBtn.textContent = `Apply ${timestamps.length} timestamps as splices`;
+    } else {
+      el.importTimestampsBtn.classList.add('hidden');
+    }
+
+    updateFilenamePreview();
+    renderSegments();
+  }
+
+  // --- Naming Convention ---
+  function getNamingTemplate() {
+    const val = el.conventionSelect.value;
+    if (val === 'custom') {
+      return el.customTemplateInput.value.trim() || '{num}-{prefix}-{track}';
+    }
+    return val;
+  }
+
+  function buildOutputFilename(index, totalCount, trackName, ext) {
+    const padMode = el.paddingSelect.value;
+    let padWidth = 2;
+    if (padMode === '3') padWidth = 3;
+    else if (padMode === 'auto') padWidth = Math.max(2, String(Math.max(totalCount, 1)).length);
+
+    const numStr = String(index + 1).padStart(padWidth, '0');
+    const prefix = sanitizeFilenamePart(el.prefixInput.value);
+    const track = sanitizeFilenamePart(trackName || `Track ${index + 1}`);
+    const template = getNamingTemplate();
+
+    let result = template
+      .replace(/\{num\}/gi, numStr)
+      .replace(/\{prefix\}/gi, prefix)
+      .replace(/\{track\}/gi, track);
+
+    // Clean up empty prefix artifacts like "01--track" or "01 -  - track" or leading "-01"
+    if (!prefix) {
+      result = result
+        .replace(/--+/g, '-')
+        .replace(/__+/g, '_')
+        .replace(/\s*-\s*-\s*/g, ' - ')
+        .replace(/^[\s\-_]+/, '')
+        .replace(/[\s\-_]+$/, '');
+    }
+
+    const spaceMode = el.spaceHandlingSelect.value;
+    if (spaceMode === 'dash') {
+      result = result.replace(/\s+/g, '-').replace(/--+/g, '-');
+    } else if (spaceMode === 'underscore') {
+      result = result.replace(/\s+/g, '_').replace(/__+/g, '_');
+    }
+
+    result = sanitizeFilenamePart(result) || `${numStr}-segment`;
+    const extension = ext || (state.video ? state.video.extension : '.mp4');
+    return `${result}${extension}`;
+  }
+
+  function updateFilenamePreview() {
+    const sampleTrack = state.trackNames[0] || 'trackname';
+    const total = Math.max(getSegments().length, state.trackNames.length, 1);
+    const ext = state.video ? state.video.extension : '.mp4';
+    el.filenamePreview.textContent = buildOutputFilename(0, total, sampleTrack, ext);
+  }
+
+  // --- Segments Computation ---
+  function getSegments() {
+    if (!state.video) return [];
+    const duration = state.video.duration;
+    const points = [0, ...state.splices, duration];
+    const total = points.length - 1;
+    const segments = [];
+
+    for (let i = 0; i < total; i++) {
+      const start = points[i];
+      const end = points[i + 1];
+      const defaultName = state.trackNames[i] || `Track ${String(i + 1).padStart(2, '0')}`;
+      const trackName =
+        state.manualTrackOverrides[i] !== undefined
+          ? state.manualTrackOverrides[i]
+          : defaultName;
+      const filename = buildOutputFilename(i, total, trackName, state.video.extension);
+      segments.push({
+        index: i,
+        start,
+        end,
+        duration: Math.max(0, end - start),
+        trackName,
+        filename,
+        color: SEGMENT_COLORS[i % SEGMENT_COLORS.length],
+      });
+    }
+    return segments;
+  }
+
+  // --- Video & Playback Controls ---
+  function setPlayheadTime(sec, seekPlayer = true) {
+    if (!state.video) return;
+    const clamped = Math.max(0, Math.min(state.video.duration, sec));
+    state.currentTime = clamped;
+    el.currentTimeLabel.textContent = formatTime(clamped, true);
+
+    const pct = state.video.duration > 0 ? (clamped / state.video.duration) * 100 : 0;
+    el.playhead.style.left = `${pct}%`;
+
+    if (seekPlayer) {
+      if (state.useFallbackFrames) {
+        scheduleFallbackFrame(clamped);
+      } else if (Math.abs(el.videoPlayer.currentTime - clamped) > 0.04) {
+        el.videoPlayer.currentTime = clamped;
+      }
+    }
+  }
+
+  function scheduleFallbackFrame(timeSec) {
+    if (!state.video) return;
+    clearTimeout(state.frameDebounceTimer);
+    state.frameDebounceTimer = setTimeout(() => {
+      const url = `/api/frame?path=${encodeURIComponent(state.video.path)}&time=${timeSec.toFixed(3)}`;
+      el.fallbackFrame.src = url;
+    }, 120);
+  }
+
+  function activateFallbackMode() {
+    state.useFallbackFrames = true;
+    el.videoPlayer.classList.add('hidden');
+    el.fallbackFrame.classList.remove('hidden');
+    el.fallbackNotice.classList.remove('hidden');
+    scheduleFallbackFrame(state.currentTime);
+  }
+
+  function updatePlayButtonIcon() {
+    const playing = !el.videoPlayer.paused && !el.videoPlayer.ended;
+    el.playIcon.classList.toggle('hidden', playing);
+    el.pauseIcon.classList.toggle('hidden', !playing);
+  }
+
+  function togglePlayPause() {
+    if (!state.video || state.useFallbackFrames) return;
+    if (el.videoPlayer.paused) {
+      el.videoPlayer.play().catch(() => {});
+    } else {
+      el.videoPlayer.pause();
+    }
+  }
+
+  // --- Splice Management ---
+  function addSpliceAt(timeSec) {
+    if (!state.video) return;
+    const dur = state.video.duration;
+    const t = Math.max(0.2, Math.min(dur - 0.2, timeSec));
+    // Avoid duplicate splices within 0.25s of an existing one
+    if (state.splices.some((s) => Math.abs(s - t) < 0.25)) {
+      showBanner(`A splice already exists near ${formatTime(t, true)}.`, 'info');
+      return;
+    }
+    state.splices.push(t);
+    state.splices.sort((a, b) => a - b);
+    hideBanner();
+    renderTimelineOverlays();
+    renderSegments();
+  }
+
+  function removeSpliceAtIndex(idx) {
+    if (idx < 0 || idx >= state.splices.length) return;
+    state.splices.splice(idx, 1);
+    renderTimelineOverlays();
+    renderSegments();
+  }
+
+  function clearAllSplices() {
+    state.splices = [];
+    state.manualTrackOverrides = {};
+    renderTimelineOverlays();
+    renderSegments();
+  }
+
+  // --- Timeline Rendering ---
+  function renderTimeRuler() {
+    el.timeRuler.innerHTML = '';
+    if (!state.video) return;
+    const duration = state.video.duration;
+    const trackWidth = el.timelineTrack.clientWidth || 800;
+    const minTickPx = 90;
+    const maxTicks = Math.max(4, Math.floor(trackWidth / minTickPx));
+    const rawStep = duration / maxTicks;
+
+    // Snap step to nice intervals (seconds)
+    const niceSteps = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 3600];
+    const step = niceSteps.find((s) => s >= rawStep) || 3600;
+
+    for (let t = 0; t <= duration; t += step) {
+      const pct = (t / duration) * 100;
+      const tick = document.createElement('div');
+      tick.className = 'ruler-tick';
+      tick.style.left = `${pct}%`;
+      tick.textContent = formatTime(t, false);
+      el.timeRuler.appendChild(tick);
+    }
+  }
+
+  function renderFilmstrip(job) {
+    if (!job || !job.items || job.items.length === 0) return;
+
+    // Build slots once if count changed
+    if (el.filmstrip.children.length !== job.items.length || el.filmstrip.querySelector('.filmstrip-empty')) {
+      el.filmstrip.innerHTML = '';
+      for (const item of job.items) {
+        const slot = document.createElement('div');
+        slot.className = 'thumb-slot loading';
+        slot.dataset.index = String(item.index);
+        el.filmstrip.appendChild(slot);
+      }
+    }
+
+    for (const item of job.items) {
+      const slot = el.filmstrip.children[item.index];
+      if (!slot) continue;
+      if (item.ready && !slot.dataset.loaded) {
+        slot.dataset.loaded = '1';
+        slot.classList.remove('loading');
+        const img = document.createElement('img');
+        img.src = item.url;
+        img.alt = `Frame at ${formatTime(item.time, false)}`;
+        img.loading = 'lazy';
+        slot.appendChild(img);
+      }
+    }
+
+    if (job.status === 'done') {
+      el.thumbStatusLabel.textContent = `${job.total} thumbnails ready across full video`;
+    } else {
+      el.thumbStatusLabel.textContent = `Generating thumbnails: ${job.completed} / ${job.total}…`;
+    }
+  }
+
+  function renderTimelineOverlays() {
+    el.segmentsOverlay.innerHTML = '';
+    el.markersLayer.innerHTML = '';
+
+    if (!state.video) {
+      el.spliceCountLabel.textContent = '0 splices · 0 segments';
+      return;
+    }
+
+    const dur = state.video.duration;
+    const segments = getSegments();
+
+    for (const seg of segments) {
+      const leftPct = (seg.start / dur) * 100;
+      const widthPct = ((seg.end - seg.start) / dur) * 100;
+      const band = document.createElement('div');
+      band.className = 'segment-band';
+      band.style.left = `${leftPct}%`;
+      band.style.width = `${widthPct}%`;
+      band.style.background = seg.color;
+      band.title = `${seg.filename} (${formatTime(seg.start, false)} – ${formatTime(seg.end, false)})`;
+      band.textContent = `${String(seg.index + 1).padStart(2, '0')} · ${seg.trackName}`;
+      band.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setPlayheadTime(seg.start, true);
+      });
+      el.segmentsOverlay.appendChild(band);
+    }
+
+    state.splices.forEach((timeSec, idx) => {
+      const pct = (timeSec / dur) * 100;
+      const marker = document.createElement('div');
+      marker.className = 'splice-marker';
+      marker.style.left = `${pct}%`;
+      marker.title = `Splice #${idx + 1} at ${formatTime(timeSec, true)} (drag to move, double-click to remove)`;
+
+      const handle = document.createElement('div');
+      handle.className = 'splice-marker-handle';
+      marker.appendChild(handle);
+
+      marker.addEventListener('mousedown', (e) => {
+        e.stopPropagation();
+        state.draggingSpliceIndex = idx;
+        marker.classList.add('dragging');
+      });
+
+      marker.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        removeSpliceAtIndex(idx);
+      });
+
+      el.markersLayer.appendChild(marker);
+    });
+
+    el.spliceCountLabel.textContent = `${state.splices.length} ${state.splices.length === 1 ? 'splice' : 'splices'} · ${segments.length} ${segments.length === 1 ? 'segment' : 'segments'}`;
+    el.clearSplicesBtn.disabled = state.splices.length === 0;
+  }
+
+  function renderSegments() {
+    const segments = getSegments();
+    el.segmentCountBadge.textContent = `${segments.length} ${segments.length === 1 ? 'file' : 'files'}`;
+    el.splitVideoBtn.disabled = !state.video || segments.length === 0 || (state.splitJob && state.splitJob.status === 'running');
+    el.splitVideoBtn.textContent = segments.length > 0 ? `Split Video (${segments.length} ${segments.length === 1 ? 'file' : 'files'})` : 'Split Video';
+
+    if (segments.length === 0) {
+      el.segmentsList.innerHTML = `<div class="segments-empty">Load a video and click <strong>Splice Here</strong> on the timeline to divide it into segments.</div>`;
+      return;
+    }
+
+    const jobSegs = state.splitJob ? state.splitJob.segments : null;
+    el.segmentsList.innerHTML = '';
+
+    for (const seg of segments) {
+      const item = document.createElement('div');
+      item.className = 'segment-item';
+
+      const top = document.createElement('div');
+      top.className = 'segment-top';
+
+      const numTime = document.createElement('div');
+      numTime.className = 'segment-num-time';
+      numTime.innerHTML = `
+        <span class="seg-swatch" style="background:${seg.color}"></span>
+        <strong>#${String(seg.index + 1).padStart(2, '0')}</strong>
+        <span>${formatTime(seg.start, false)} → ${formatTime(seg.end, false)}</span>
+        <span class="muted-text">(${formatTime(seg.duration, false)})</span>
+      `;
+
+      const actions = document.createElement('div');
+      actions.className = 'segment-actions';
+
+      const jumpBtn = document.createElement('button');
+      jumpBtn.type = 'button';
+      jumpBtn.className = 'btn btn-ghost btn-sm';
+      jumpBtn.textContent = 'Jump';
+      jumpBtn.title = 'Jump playhead to segment start';
+      jumpBtn.addEventListener('click', () => setPlayheadTime(seg.start, true));
+      actions.appendChild(jumpBtn);
+
+      // Removing the splice at the end of this segment merges it with the next segment
+      if (seg.index < state.splices.length) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn btn-ghost btn-sm';
+        delBtn.textContent = '×';
+        delBtn.title = 'Remove splice at end of this segment';
+        delBtn.addEventListener('click', () => removeSpliceAtIndex(seg.index));
+        actions.appendChild(delBtn);
+      }
+
+      top.appendChild(numTime);
+      top.appendChild(actions);
+
+      const nameInput = document.createElement('input');
+      nameInput.type = 'text';
+      nameInput.className = 'segment-track-input';
+      nameInput.value = seg.trackName;
+      nameInput.placeholder = `Track ${seg.index + 1}`;
+      nameInput.setAttribute('aria-label', `Track name for segment ${seg.index + 1}`);
+      nameInput.addEventListener('input', (e) => {
+        state.manualTrackOverrides[seg.index] = e.target.value;
+        const updated = buildOutputFilename(seg.index, segments.length, e.target.value, state.video.extension);
+        filenameEl.textContent = updated;
+        renderTimelineOverlays();
+      });
+
+      const filenameEl = document.createElement('div');
+      filenameEl.className = 'segment-filename';
+      filenameEl.textContent = seg.filename;
+
+      item.appendChild(top);
+      item.appendChild(nameInput);
+      item.appendChild(filenameEl);
+
+      if (jobSegs && jobSegs[seg.index]) {
+        const js = jobSegs[seg.index];
+        const statusEl = document.createElement('div');
+        statusEl.className = `segment-status ${js.status}`;
+        if (js.status === 'done') {
+          statusEl.textContent = `Saved (${formatBytes(js.size)})`;
+        } else if (js.status === 'running') {
+          statusEl.textContent = `Splitting… ${Math.round(js.progress * 100)}%`;
+        } else if (js.status === 'error') {
+          statusEl.textContent = `Error: ${js.error || 'Failed'}`;
+        } else if (js.status === 'cancelled') {
+          statusEl.textContent = 'Cancelled';
+        }
+        if (statusEl.textContent) item.appendChild(statusEl);
+      }
+
+      el.segmentsList.appendChild(item);
+    }
+
+    renderTimelineOverlays();
+  }
+
+  // --- Timeline Pointer Interaction ---
+  function getTimeFromClientX(clientX) {
+    if (!state.video) return 0;
+    const rect = el.timelineTrack.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return ratio * state.video.duration;
+  }
+
+  el.timelineTrack.addEventListener('mousedown', (e) => {
+    if (!state.video || state.draggingSpliceIndex !== -1) return;
+    state.isScrubbing = true;
+    setPlayheadTime(getTimeFromClientX(e.clientX), true);
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!state.video) return;
+    if (state.draggingSpliceIndex !== -1) {
+      const t = Math.max(0.2, Math.min(state.video.duration - 0.2, getTimeFromClientX(e.clientX)));
+      state.splices[state.draggingSpliceIndex] = t;
+      setPlayheadTime(t, true);
+      renderTimelineOverlays();
+      return;
+    }
+    if (state.isScrubbing) {
+      setPlayheadTime(getTimeFromClientX(e.clientX), true);
+    }
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (state.draggingSpliceIndex !== -1) {
+      state.splices.sort((a, b) => a - b);
+      state.draggingSpliceIndex = -1;
+      renderTimelineOverlays();
+      renderSegments();
+    }
+    state.isScrubbing = false;
+  });
+
+  el.timelineTrack.addEventListener('mousemove', (e) => {
+    if (!state.video) return;
+    const rect = el.timelineTrack.getBoundingClientRect();
+    const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const t = (x / rect.width) * state.video.duration;
+    el.hoverIndicator.classList.remove('hidden');
+    el.hoverIndicator.style.left = `${x}px`;
+    el.hoverTooltip.textContent = formatTime(t, true);
+    // Flip tooltip near right edge
+    if (x > rect.width - 90) {
+      el.hoverTooltip.style.left = 'auto';
+      el.hoverTooltip.style.right = '6px';
+    } else {
+      el.hoverTooltip.style.left = '6px';
+      el.hoverTooltip.style.right = 'auto';
+    }
+  });
+
+  el.timelineTrack.addEventListener('mouseleave', () => {
+    el.hoverIndicator.classList.add('hidden');
+  });
+
+  // Zoom control
+  el.zoomSlider.addEventListener('input', () => {
+    state.zoom = parseFloat(el.zoomSlider.value) || 1;
+    el.zoomValue.textContent = `${state.zoom}x`;
+    el.timelineTrack.style.width = `${state.zoom * 100}%`;
+    renderTimeRuler();
+  });
+
+  // --- Loading a Source Video ---
+  async function loadSourceVideo(filePath) {
+    if (!filePath || !filePath.trim()) {
+      showBanner('Please select or enter a source video file path.', 'error');
+      return;
+    }
+
+    hideBanner();
+    showBanner('Analyzing video file…', 'info');
+    el.loadSourceBtn.disabled = true;
+
+    try {
+      const info = await api('/api/probe', {
+        method: 'POST',
+        body: JSON.stringify({ path: filePath.trim() }),
+      });
+
+      state.video = info;
+      state.currentTime = 0;
+      state.splices = [];
+      state.manualTrackOverrides = {};
+      state.splitJob = null;
+      state.useFallbackFrames = false;
+      el.exportProgressBox.classList.add('hidden');
+
+      el.sourcePathInput.value = info.path;
+      el.emptyState.classList.add('hidden');
+      el.fallbackFrame.classList.add('hidden');
+      el.fallbackNotice.classList.add('hidden');
+      el.videoPlayer.classList.remove('hidden');
+
+      // Update metadata strip
+      const resolution = info.width && info.height ? `${info.width}×${info.height}` : 'Unknown res';
+      const codecs = [info.videoCodec, info.audioCodec].filter(Boolean).join(' / ') || 'unknown';
+      el.videoMetaBar.innerHTML = `
+        <strong>${escapeHtml(info.name)}</strong>
+        <span class="meta-pill format">${escapeHtml(info.extension.toUpperCase())}</span>
+        <span class="meta-pill">${formatTime(info.duration, false)}</span>
+        <span class="meta-pill">${resolution}${info.fps ? ` @ ${info.fps}fps` : ''}</span>
+        <span class="meta-pill">${escapeHtml(codecs)}</span>
+        <span class="meta-pill">${formatBytes(info.size)}</span>
+      `;
+
+      // Enable controls
+      el.playPauseBtn.disabled = false;
+      el.speedSelect.disabled = false;
+      el.spliceBtn.disabled = false;
+      el.zoomSlider.disabled = false;
+      document.querySelectorAll('[data-seek]').forEach((btn) => (btn.disabled = false));
+
+      el.durationLabel.textContent = formatTime(info.duration, true);
+      el.currentTimeLabel.textContent = formatTime(0, true);
+      el.playhead.style.left = '0%';
+      el.zoomSlider.value = '1';
+      el.zoomValue.textContent = '1x';
+      el.timelineTrack.style.width = '100%';
+
+      if (info.browserPlayable) {
+        el.videoPlayer.src = `/api/stream?path=${encodeURIComponent(info.path)}`;
+        el.videoPlayer.load();
+      } else {
+        el.videoPlayer.removeAttribute('src');
+        activateFallbackMode();
+      }
+
+      renderTimeRuler();
+      parseTrackList();
+      updateFilenamePreview();
+      renderSegments();
+      startThumbnails(info);
+      showBanner(`Loaded "${info.name}" (${formatTime(info.duration, false)}). Scrub the timeline and click Splice Here to mark cuts.`, 'success');
+    } catch (err) {
+      showBanner(`Failed to load video: ${err.message}`, 'error');
+    } finally {
+      el.loadSourceBtn.disabled = false;
+    }
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  async function startThumbnails(info) {
+    if (state.thumbPollTimer) clearInterval(state.thumbPollTimer);
+    el.thumbStatusLabel.textContent = 'Starting thumbnail generation…';
+    el.filmstrip.innerHTML = '<div class="filmstrip-empty">Extracting video thumbnails…</div>';
+
+    try {
+      const job = await api('/api/thumbnails/start', {
+        method: 'POST',
+        body: JSON.stringify({
+          path: info.path,
+          hash: info.hash,
+          duration: info.duration,
+        }),
+      });
+      state.thumbJob = job;
+      renderFilmstrip(job);
+
+      if (job.status !== 'done') {
+        state.thumbPollTimer = setInterval(async () => {
+          try {
+            const updated = await api(`/api/thumbnails/status/${encodeURIComponent(job.jobId)}`);
+            state.thumbJob = updated;
+            renderFilmstrip(updated);
+            if (updated.status === 'done' || updated.status === 'error') {
+              clearInterval(state.thumbPollTimer);
+              state.thumbPollTimer = null;
+            }
+          } catch (_) {
+            clearInterval(state.thumbPollTimer);
+            state.thumbPollTimer = null;
+          }
+        }, 500);
+      }
+    } catch (err) {
+      el.thumbStatusLabel.textContent = `Thumbnail error: ${err.message}`;
+    }
+  }
+
+  // --- Splitting / Export ---
+  async function startSplit() {
+    if (!state.video) return;
+    const segments = getSegments();
+    if (segments.length === 0) return;
+
+    const outputDir = el.outputDirInput.value.trim();
+    const mode = el.accurateCutCheckbox.checked ? 'accurate' : 'copy';
+    const overwrite = el.overwriteCheckbox.checked;
+
+    el.splitVideoBtn.disabled = true;
+    el.cancelSplitBtn.classList.remove('hidden');
+    el.exportProgressBox.classList.remove('hidden');
+    el.exportProgressLabel.textContent = `Starting split (0 / ${segments.length})…`;
+    el.exportProgressPct.textContent = '0%';
+    el.exportProgressFill.style.width = '0%';
+    hideBanner();
+
+    try {
+      const job = await api('/api/split', {
+        method: 'POST',
+        body: JSON.stringify({
+          sourcePath: state.video.path,
+          outputDir,
+          mode,
+          overwrite,
+          segments: segments.map((s) => ({
+            start: s.start,
+            end: s.end,
+            filename: s.filename,
+          })),
+        }),
+      });
+      state.splitJob = job;
+      renderSegments();
+
+      if (state.splitPollTimer) clearInterval(state.splitPollTimer);
+      state.splitPollTimer = setInterval(async () => {
+        try {
+          const updated = await api(`/api/split/status/${encodeURIComponent(job.jobId)}`);
+          state.splitJob = updated;
+          const pct = Math.round((updated.overallProgress || 0) * 100);
+          el.exportProgressFill.style.width = `${pct}%`;
+          el.exportProgressPct.textContent = `${pct}%`;
+
+          if (updated.status === 'running') {
+            const cur = updated.segments[updated.currentIndex];
+            el.exportProgressLabel.textContent = `Splitting ${updated.currentIndex + 1} / ${updated.total}: ${cur ? cur.filename : ''}`;
+          } else {
+            clearInterval(state.splitPollTimer);
+            state.splitPollTimer = null;
+            el.cancelSplitBtn.classList.add('hidden');
+            el.splitVideoBtn.disabled = false;
+
+            if (updated.status === 'done') {
+              el.exportProgressLabel.textContent = `Done! ${updated.completedCount} files saved to ${updated.outputDir}`;
+              showBanner(`Successfully created ${updated.completedCount} video files in ${updated.outputDir}`, 'success');
+            } else if (updated.status === 'cancelled') {
+              el.exportProgressLabel.textContent = 'Split cancelled.';
+              showBanner('Split job was cancelled.', 'info');
+            } else {
+              el.exportProgressLabel.textContent = 'Finished with some errors.';
+              showBanner('Split finished with errors. Check the segments list for details.', 'error');
+            }
+          }
+          renderSegments();
+        } catch (err) {
+          clearInterval(state.splitPollTimer);
+          state.splitPollTimer = null;
+          el.cancelSplitBtn.classList.add('hidden');
+          el.splitVideoBtn.disabled = false;
+          showBanner(`Error checking split progress: ${err.message}`, 'error');
+        }
+      }, 350);
+    } catch (err) {
+      el.cancelSplitBtn.classList.add('hidden');
+      el.splitVideoBtn.disabled = false;
+      showBanner(`Split failed to start: ${err.message}`, 'error');
+    }
+  }
+
+  async function cancelSplit() {
+    if (!state.splitJob) return;
+    try {
+      await api(`/api/split/cancel/${encodeURIComponent(state.splitJob.jobId)}`, { method: 'POST' });
+    } catch (_) {}
+  }
+
+  // --- Event Wiring ---
+  async function browseSourceFile() {
+    try {
+      el.browseSourceBtn.disabled = true;
+      const res = await api('/api/pick-file', { method: 'POST', body: '{}' });
+      if (res.path) {
+        el.sourcePathInput.value = res.path;
+        await loadSourceVideo(res.path);
+      }
+    } catch (err) {
+      showBanner(err.message, 'error');
+    } finally {
+      el.browseSourceBtn.disabled = false;
+    }
+  }
+
+  async function browseOutputFolder() {
+    try {
+      el.browseOutputBtn.disabled = true;
+      const res = await api('/api/pick-folder', {
+        method: 'POST',
+        body: JSON.stringify({ defaultDir: el.outputDirInput.value.trim() }),
+      });
+      if (res.path) {
+        el.outputDirInput.value = res.path;
+      }
+    } catch (err) {
+      showBanner(err.message, 'error');
+    } finally {
+      el.browseOutputBtn.disabled = false;
+    }
+  }
+
+  el.browseSourceBtn.addEventListener('click', browseSourceFile);
+  el.emptyBrowseBtn.addEventListener('click', browseSourceFile);
+  el.loadSourceBtn.addEventListener('click', () => loadSourceVideo(el.sourcePathInput.value));
+  el.sourcePathInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') loadSourceVideo(el.sourcePathInput.value);
+  });
+
+  el.browseOutputBtn.addEventListener('click', browseOutputFolder);
+  el.openOutputBtn.addEventListener('click', async () => {
+    try {
+      await api('/api/open-folder', {
+        method: 'POST',
+        body: JSON.stringify({ path: el.outputDirInput.value.trim() }),
+      });
+    } catch (err) {
+      showBanner(err.message, 'error');
+    }
+  });
+
+  // Video player events
+  el.videoPlayer.addEventListener('timeupdate', () => {
+    if (!state.isScrubbing && state.draggingSpliceIndex === -1 && state.video) {
+      setPlayheadTime(el.videoPlayer.currentTime, false);
+    }
+  });
+  el.videoPlayer.addEventListener('play', updatePlayButtonIcon);
+  el.videoPlayer.addEventListener('pause', updatePlayButtonIcon);
+  el.videoPlayer.addEventListener('ended', updatePlayButtonIcon);
+  el.videoPlayer.addEventListener('error', () => {
+    if (state.video && !state.useFallbackFrames) {
+      activateFallbackMode();
+    }
+  });
+
+  el.playPauseBtn.addEventListener('click', togglePlayPause);
+  el.speedSelect.addEventListener('change', () => {
+    el.videoPlayer.playbackRate = parseFloat(el.speedSelect.value) || 1;
+  });
+
+  document.querySelectorAll('[data-seek]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const delta = parseFloat(btn.dataset.seek);
+      setPlayheadTime(state.currentTime + delta, true);
+    });
+  });
+
+  el.spliceBtn.addEventListener('click', () => addSpliceAt(state.currentTime));
+  el.clearSplicesBtn.addEventListener('click', clearAllSplices);
+
+  // Naming & Track list events
+  el.prefixInput.addEventListener('input', () => {
+    updateFilenamePreview();
+    renderSegments();
+  });
+  el.conventionSelect.addEventListener('change', () => {
+    el.customTemplateField.classList.toggle('hidden', el.conventionSelect.value !== 'custom');
+    updateFilenamePreview();
+    renderSegments();
+  });
+  el.customTemplateInput.addEventListener('input', () => {
+    updateFilenamePreview();
+    renderSegments();
+  });
+  el.paddingSelect.addEventListener('change', () => {
+    updateFilenamePreview();
+    renderSegments();
+  });
+  el.spaceHandlingSelect.addEventListener('change', () => {
+    updateFilenamePreview();
+    renderSegments();
+  });
+  el.trackListInput.addEventListener('input', parseTrackList);
+  el.stripLeadingNumbersCheckbox.addEventListener('change', parseTrackList);
+
+  el.importTimestampsBtn.addEventListener('click', () => {
+    if (!state.video || state.detectedTimestamps.length === 0) return;
+    const dur = state.video.duration;
+    // Skip timestamp 0:00 (already start of video), keep valid interior timestamps
+    const cuts = state.detectedTimestamps
+      .map((t) => t.time)
+      .filter((t) => t > 0.2 && t < dur - 0.2)
+      .sort((a, b) => a - b);
+    state.splices = [...new Set(cuts)];
+    state.manualTrackOverrides = {};
+    renderTimelineOverlays();
+    renderSegments();
+    showBanner(`Applied ${state.splices.length} splice points from pasted timestamps.`, 'success');
+  });
+
+  el.splitVideoBtn.addEventListener('click', startSplit);
+  el.cancelSplitBtn.addEventListener('click', cancelSplit);
+
+  // Keyboard shortcuts (ignored when typing in inputs/textareas)
+  window.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (!state.video) return;
+
+    if (e.code === 'Space') {
+      e.preventDefault();
+      togglePlayPause();
+    } else if (e.key === 's' || e.key === 'S') {
+      e.preventDefault();
+      addSpliceAt(state.currentTime);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setPlayheadTime(state.currentTime - (e.shiftKey ? 5 : 1), true);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setPlayheadTime(state.currentTime + (e.shiftKey ? 5 : 1), true);
+    } else if (e.key === ',') {
+      e.preventDefault();
+      const frame = state.video.fps ? 1 / state.video.fps : 1 / 30;
+      setPlayheadTime(state.currentTime - frame, true);
+    } else if (e.key === '.') {
+      e.preventDefault();
+      const frame = state.video.fps ? 1 / state.video.fps : 1 / 30;
+      setPlayheadTime(state.currentTime + frame, true);
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if (state.video) renderTimeRuler();
+  });
+
+  // --- Initial Boot ---
+  async function init() {
+    try {
+      const cfg = await api('/api/config');
+      el.outputDirInput.value = cfg.defaultOutputDir;
+      if (cfg.ffmpeg && cfg.ffmpeg.available) {
+        el.ffmpegBadge.textContent = 'FFmpeg ready · Lossless format-preserving split';
+      } else {
+        el.ffmpegBadge.textContent = 'FFmpeg not found!';
+        showBanner('FFmpeg was not detected. Please install FFmpeg (e.g. brew install ffmpeg).', 'error');
+      }
+      updateFilenamePreview();
+    } catch (err) {
+      showBanner(`Could not connect to local server: ${err.message}`, 'error');
+    }
+  }
+
+  init();
+})();
