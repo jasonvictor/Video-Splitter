@@ -75,6 +75,8 @@
     trackCountBadge: document.getElementById('trackCountBadge'),
     stripLeadingNumbersCheckbox: document.getElementById('stripLeadingNumbersCheckbox'),
     importTimestampsBtn: document.getElementById('importTimestampsBtn'),
+    ignoreFirstCheckbox: document.getElementById('ignoreFirstCheckbox'),
+    ignoreLastCheckbox: document.getElementById('ignoreLastCheckbox'),
     segmentCountBadge: document.getElementById('segmentCountBadge'),
     segmentsList: document.getElementById('segmentsList'),
     accurateCutCheckbox: document.getElementById('accurateCutCheckbox'),
@@ -241,7 +243,8 @@
 
   function updateFilenamePreview() {
     const sampleTrack = state.trackNames[0] || 'trackname';
-    const total = Math.max(getSegments().length, state.trackNames.length, 1);
+    const exportCount = getSegments().filter((s) => !s.ignored).length;
+    const total = Math.max(exportCount, state.trackNames.length, 1);
     const ext = state.video ? state.video.extension : '.mp4';
     el.filenamePreview.textContent = buildOutputFilename(0, total, sampleTrack, ext);
   }
@@ -251,29 +254,50 @@
     if (!state.video) return [];
     const duration = state.video.duration;
     const points = [0, ...state.splices, duration];
-    const total = points.length - 1;
-    const segments = [];
+    const totalRaw = points.length - 1;
+    const ignoreFirst = el.ignoreFirstCheckbox.checked;
+    const ignoreLast = el.ignoreLastCheckbox.checked;
 
-    for (let i = 0; i < total; i++) {
-      const start = points[i];
-      const end = points[i + 1];
-      const defaultName = state.trackNames[i] || `Track ${String(i + 1).padStart(2, '0')}`;
-      const trackName =
-        state.manualTrackOverrides[i] !== undefined
-          ? state.manualTrackOverrides[i]
-          : defaultName;
-      const filename = buildOutputFilename(i, total, trackName, state.video.extension);
-      segments.push({
+    const rawSegments = [];
+    let exportTotal = 0;
+    for (let i = 0; i < totalRaw; i++) {
+      const ignored = (ignoreFirst && i === 0) || (ignoreLast && i === totalRaw - 1);
+      if (!ignored) exportTotal++;
+      rawSegments.push({
         index: i,
-        start,
-        end,
-        duration: Math.max(0, end - start),
-        trackName,
-        filename,
-        color: SEGMENT_COLORS[i % SEGMENT_COLORS.length],
+        start: points[i],
+        end: points[i + 1],
+        duration: Math.max(0, points[i + 1] - points[i]),
+        ignored,
       });
     }
-    return segments;
+
+    let exportIdx = 0;
+    return rawSegments.map((seg) => {
+      if (seg.ignored) {
+        return {
+          ...seg,
+          exportIndex: -1,
+          trackName: '',
+          filename: null,
+          color: 'transparent',
+        };
+      }
+      const curExportIdx = exportIdx++;
+      const defaultName = state.trackNames[curExportIdx] || `Track ${String(curExportIdx + 1).padStart(2, '0')}`;
+      const trackName =
+        state.manualTrackOverrides[curExportIdx] !== undefined
+          ? state.manualTrackOverrides[curExportIdx]
+          : defaultName;
+      const filename = buildOutputFilename(curExportIdx, exportTotal, trackName, state.video.extension);
+      return {
+        ...seg,
+        exportIndex: curExportIdx,
+        trackName,
+        filename,
+        color: SEGMENT_COLORS[curExportIdx % SEGMENT_COLORS.length],
+      };
+    });
   }
 
   // --- Video & Playback Controls ---
@@ -433,12 +457,17 @@
       const leftPct = (seg.start / dur) * 100;
       const widthPct = ((seg.end - seg.start) / dur) * 100;
       const band = document.createElement('div');
-      band.className = 'segment-band';
+      band.className = seg.ignored ? 'segment-band ignored' : 'segment-band';
       band.style.left = `${leftPct}%`;
       band.style.width = `${widthPct}%`;
-      band.style.background = seg.color;
-      band.title = `${seg.filename} (${formatTime(seg.start, false)} – ${formatTime(seg.end, false)})`;
-      band.textContent = `${String(seg.index + 1).padStart(2, '0')} · ${seg.trackName}`;
+      if (!seg.ignored) {
+        band.style.background = seg.color;
+        band.title = `${seg.filename} (${formatTime(seg.start, false)} – ${formatTime(seg.end, false)})`;
+        band.textContent = `${String(seg.exportIndex + 1).padStart(2, '0')} · ${seg.trackName}`;
+      } else {
+        band.title = `Ignored (${formatTime(seg.start, false)} – ${formatTime(seg.end, false)})`;
+        band.textContent = 'Ignored';
+      }
       band.addEventListener('click', (e) => {
         e.stopPropagation();
         setPlayheadTime(seg.start, true);
@@ -471,15 +500,31 @@
       el.markersLayer.appendChild(marker);
     });
 
-    el.spliceCountLabel.textContent = `${state.splices.length} ${state.splices.length === 1 ? 'splice' : 'splices'} · ${segments.length} ${segments.length === 1 ? 'segment' : 'segments'}`;
+    const exportCount = segments.filter((s) => !s.ignored).length;
+    const ignoredCount = segments.length - exportCount;
+    const ignoredText = ignoredCount > 0 ? ` (${ignoredCount} ignored)` : '';
+    el.spliceCountLabel.textContent = `${state.splices.length} ${state.splices.length === 1 ? 'splice' : 'splices'} · ${exportCount} ${exportCount === 1 ? 'file' : 'files'}${ignoredText}`;
     el.clearSplicesBtn.disabled = state.splices.length === 0;
   }
 
   function renderSegments() {
     const segments = getSegments();
-    el.segmentCountBadge.textContent = `${segments.length} ${segments.length === 1 ? 'file' : 'files'}`;
-    el.splitVideoBtn.disabled = !state.video || segments.length === 0 || (state.splitJob && state.splitJob.status === 'running');
-    el.splitVideoBtn.textContent = segments.length > 0 ? `Split Video (${segments.length} ${segments.length === 1 ? 'file' : 'files'})` : 'Split Video';
+    const exportSegments = segments.filter((s) => !s.ignored);
+    const ignoredCount = segments.length - exportSegments.length;
+
+    el.segmentCountBadge.textContent =
+      ignoredCount > 0
+        ? `${exportSegments.length} ${exportSegments.length === 1 ? 'file' : 'files'} · ${ignoredCount} ignored`
+        : `${exportSegments.length} ${exportSegments.length === 1 ? 'file' : 'files'}`;
+
+    el.splitVideoBtn.disabled =
+      !state.video ||
+      exportSegments.length === 0 ||
+      (state.splitJob && state.splitJob.status === 'running');
+    el.splitVideoBtn.textContent =
+      exportSegments.length > 0
+        ? `Split Video (${exportSegments.length} ${exportSegments.length === 1 ? 'file' : 'files'})`
+        : 'Split Video';
 
     if (segments.length === 0) {
       el.segmentsList.innerHTML = `<div class="segments-empty">Load a video and click <strong>Splice Here</strong> on the timeline to divide it into segments.</div>`;
@@ -491,19 +536,27 @@
 
     for (const seg of segments) {
       const item = document.createElement('div');
-      item.className = 'segment-item';
+      item.className = seg.ignored ? 'segment-item ignored' : 'segment-item';
 
       const top = document.createElement('div');
       top.className = 'segment-top';
 
       const numTime = document.createElement('div');
       numTime.className = 'segment-num-time';
-      numTime.innerHTML = `
-        <span class="seg-swatch" style="background:${seg.color}"></span>
-        <strong>#${String(seg.index + 1).padStart(2, '0')}</strong>
-        <span>${formatTime(seg.start, false)} → ${formatTime(seg.end, false)}</span>
-        <span class="muted-text">(${formatTime(seg.duration, false)})</span>
-      `;
+      if (seg.ignored) {
+        numTime.innerHTML = `
+          <span class="ignored-pill">Ignored</span>
+          <span>${formatTime(seg.start, false)} → ${formatTime(seg.end, false)}</span>
+          <span class="muted-text">(${formatTime(seg.duration, false)})</span>
+        `;
+      } else {
+        numTime.innerHTML = `
+          <span class="seg-swatch" style="background:${seg.color}"></span>
+          <strong>#${String(seg.exportIndex + 1).padStart(2, '0')}</strong>
+          <span>${formatTime(seg.start, false)} → ${formatTime(seg.end, false)}</span>
+          <span class="muted-text">(${formatTime(seg.duration, false)})</span>
+        `;
+      }
 
       const actions = document.createElement('div');
       actions.className = 'segment-actions';
@@ -529,42 +582,49 @@
 
       top.appendChild(numTime);
       top.appendChild(actions);
-
-      const nameInput = document.createElement('input');
-      nameInput.type = 'text';
-      nameInput.className = 'segment-track-input';
-      nameInput.value = seg.trackName;
-      nameInput.placeholder = `Track ${seg.index + 1}`;
-      nameInput.setAttribute('aria-label', `Track name for segment ${seg.index + 1}`);
-      nameInput.addEventListener('input', (e) => {
-        state.manualTrackOverrides[seg.index] = e.target.value;
-        const updated = buildOutputFilename(seg.index, segments.length, e.target.value, state.video.extension);
-        filenameEl.textContent = updated;
-        renderTimelineOverlays();
-      });
-
-      const filenameEl = document.createElement('div');
-      filenameEl.className = 'segment-filename';
-      filenameEl.textContent = seg.filename;
-
       item.appendChild(top);
-      item.appendChild(nameInput);
-      item.appendChild(filenameEl);
 
-      if (jobSegs && jobSegs[seg.index]) {
-        const js = jobSegs[seg.index];
-        const statusEl = document.createElement('div');
-        statusEl.className = `segment-status ${js.status}`;
-        if (js.status === 'done') {
-          statusEl.textContent = `Saved (${formatBytes(js.size)})`;
-        } else if (js.status === 'running') {
-          statusEl.textContent = `Splitting… ${Math.round(js.progress * 100)}%`;
-        } else if (js.status === 'error') {
-          statusEl.textContent = `Error: ${js.error || 'Failed'}`;
-        } else if (js.status === 'cancelled') {
-          statusEl.textContent = 'Cancelled';
+      if (!seg.ignored) {
+        const nameInput = document.createElement('input');
+        nameInput.type = 'text';
+        nameInput.className = 'segment-track-input';
+        nameInput.value = seg.trackName;
+        nameInput.placeholder = `Track ${seg.exportIndex + 1}`;
+        nameInput.setAttribute('aria-label', `Track name for segment ${seg.exportIndex + 1}`);
+        nameInput.addEventListener('input', (e) => {
+          state.manualTrackOverrides[seg.exportIndex] = e.target.value;
+          const updated = buildOutputFilename(
+            seg.exportIndex,
+            exportSegments.length,
+            e.target.value,
+            state.video.extension
+          );
+          filenameEl.textContent = updated;
+          renderTimelineOverlays();
+        });
+
+        const filenameEl = document.createElement('div');
+        filenameEl.className = 'segment-filename';
+        filenameEl.textContent = seg.filename;
+
+        item.appendChild(nameInput);
+        item.appendChild(filenameEl);
+
+        if (jobSegs && jobSegs[seg.exportIndex]) {
+          const js = jobSegs[seg.exportIndex];
+          const statusEl = document.createElement('div');
+          statusEl.className = `segment-status ${js.status}`;
+          if (js.status === 'done') {
+            statusEl.textContent = `Saved (${formatBytes(js.size)})`;
+          } else if (js.status === 'running') {
+            statusEl.textContent = `Splitting… ${Math.round(js.progress * 100)}%`;
+          } else if (js.status === 'error') {
+            statusEl.textContent = `Error: ${js.error || 'Failed'}`;
+          } else if (js.status === 'cancelled') {
+            statusEl.textContent = 'Cancelled';
+          }
+          if (statusEl.textContent) item.appendChild(statusEl);
         }
-        if (statusEl.textContent) item.appendChild(statusEl);
       }
 
       el.segmentsList.appendChild(item);
@@ -768,7 +828,7 @@
   // --- Splitting / Export ---
   async function startSplit() {
     if (!state.video) return;
-    const segments = getSegments();
+    const segments = getSegments().filter((s) => !s.ignored);
     if (segments.length === 0) return;
 
     const outputDir = el.outputDirInput.value.trim();
@@ -959,6 +1019,16 @@
   });
   el.trackListInput.addEventListener('input', parseTrackList);
   el.stripLeadingNumbersCheckbox.addEventListener('change', parseTrackList);
+  el.ignoreFirstCheckbox.addEventListener('change', () => {
+    state.splitJob = null;
+    updateFilenamePreview();
+    renderSegments();
+  });
+  el.ignoreLastCheckbox.addEventListener('change', () => {
+    state.splitJob = null;
+    updateFilenamePreview();
+    renderSegments();
+  });
 
   el.importTimestampsBtn.addEventListener('click', () => {
     if (!state.video || state.detectedTimestamps.length === 0) return;
