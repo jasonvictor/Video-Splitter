@@ -785,6 +785,12 @@ kbd {
   font-weight: 700;
 }
 
+.panel-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .badge {
   padding: 2px 8px;
   border-radius: 999px;

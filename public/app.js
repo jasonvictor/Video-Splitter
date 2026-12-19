@@ -77,6 +77,8 @@
     importTimestampsBtn: document.getElementById('importTimestampsBtn'),
     ignoreFirstCheckbox: document.getElementById('ignoreFirstCheckbox'),
     ignoreLastCheckbox: document.getElementById('ignoreLastCheckbox'),
+    copyTracklistBtn: document.getElementById('copyTracklistBtn'),
+    exportTracklistBtn: document.getElementById('exportTracklistBtn'),
     segmentCountBadge: document.getElementById('segmentCountBadge'),
     segmentsList: document.getElementById('segmentsList'),
     accurateCutCheckbox: document.getElementById('accurateCutCheckbox'),
@@ -521,6 +523,8 @@
       !state.video ||
       exportSegments.length === 0 ||
       (state.splitJob && state.splitJob.status === 'running');
+    el.copyTracklistBtn.disabled = !state.video || exportSegments.length === 0;
+    el.exportTracklistBtn.disabled = !state.video || exportSegments.length === 0;
     el.splitVideoBtn.textContent =
       exportSegments.length > 0
         ? `Split Video (${exportSegments.length} ${exportSegments.length === 1 ? 'file' : 'files'})`
@@ -913,6 +917,49 @@
     } catch (_) {}
   }
 
+  // --- Tracklist & Timecodes Export ---
+  function buildTracklistExportText() {
+    const exportSegments = getSegments().filter((s) => !s.ignored);
+    return exportSegments
+      .map((seg) => `${formatTime(seg.start, false)} ${seg.trackName}`)
+      .join('\n');
+  }
+
+  async function copyTracklistExport() {
+    const text = buildTracklistExportText();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      const original = el.copyTracklistBtn.textContent;
+      el.copyTracklistBtn.textContent = 'Copied!';
+      setTimeout(() => {
+        el.copyTracklistBtn.textContent = original;
+      }, 1500);
+    } catch (err) {
+      showBanner(`Could not copy to clipboard: ${err.message}`, 'error');
+    }
+  }
+
+  function downloadTracklistExport() {
+    const text = buildTracklistExportText();
+    if (!text) return;
+    const prefix = sanitizeFilenamePart(el.prefixInput.value);
+    const sourceStem = state.video
+      ? sanitizeFilenamePart(state.video.name.replace(/\.[^.]+$/, ''))
+      : 'video';
+    const filename = `${prefix || sourceStem}-tracklist.txt`;
+    const blob = new Blob([text + '\n'], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showBanner(`Exported timecodes & track list as "${filename}".`, 'success');
+  }
+
   // --- Event Wiring ---
   async function browseSourceFile() {
     try {
@@ -1047,6 +1094,8 @@
 
   el.splitVideoBtn.addEventListener('click', startSplit);
   el.cancelSplitBtn.addEventListener('click', cancelSplit);
+  el.copyTracklistBtn.addEventListener('click', copyTracklistExport);
+  el.exportTracklistBtn.addEventListener('click', downloadTracklistExport);
 
   // Keyboard shortcuts (ignored when typing in inputs/textareas)
   window.addEventListener('keydown', (e) => {

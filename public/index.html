@@ -269,7 +269,11 @@
         <section class="panel-card segments-card">
           <div class="panel-header">
             <h2>Segments &amp; Output Files</h2>
-            <span id="segmentCountBadge" class="badge">0 files</span>
+            <div class="panel-header-actions">
+              <button id="copyTracklistBtn" class="btn btn-ghost btn-sm" type="button" disabled title="Copy timecodes and track list to clipboard">Copy</button>
+              <button id="exportTracklistBtn" class="btn btn-secondary btn-sm" type="button" disabled title="Download timecodes and track list as .txt">Export .txt</button>
+              <span id="segmentCountBadge" class="badge">0 files</span>
+            </div>
           </div>
           <div class="ignore-bar">
             <label class="checkbox-label">
