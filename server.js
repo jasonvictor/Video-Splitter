@@ -60,6 +60,17 @@ const MIME_TYPES = {
   '.flv': 'video/x-flv',
   '.wmv': 'video/x-ms-wmv',
   '.ogv': 'video/ogg',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.aiff': 'audio/aiff',
+  '.aif': 'audio/aiff',
+  '.wma': 'audio/x-ms-wma',
 };
 
 function sendJson(res, status, data) {
@@ -158,7 +169,7 @@ function parseFfmpegTime(line) {
 async function pickMacFile() {
   const script = `
     try
-      set chosenFile to choose file with prompt "Select a source video file:" of type {"public.movie", "public.audiovisual-content", "mkv", "mp4", "mov", "webm", "avi", "m4v", "ts", "flv"}
+      set chosenFile to choose file with prompt "Select a source video or audio file:" of type {"public.movie", "public.audiovisual-content", "public.audio", "mkv", "mp4", "mov", "webm", "avi", "m4v", "ts", "flv", "mp3", "wav", "m4a", "flac", "aac", "ogg", "opus", "aiff", "aif"}
       return POSIX path of chosenFile
     on error number -128
       return ""
@@ -203,32 +214,41 @@ async function probeVideo(filePath) {
 
   const info = JSON.parse(stdout);
   const streams = info.streams || [];
-  const videoStream = streams.find((s) => s.codec_type === 'video') || null;
+  // Ignore embedded album cover art (attached_pic) when checking for a real video stream
+  const videoStream = streams.find(
+    (s) => s.codec_type === 'video' && !(s.disposition && Number(s.disposition.attached_pic) === 1)
+  ) || null;
   const audioStream = streams.find((s) => s.codec_type === 'audio') || null;
   const duration = parseFloat(
     (info.format && info.format.duration) ||
     (videoStream && videoStream.duration) ||
+    (audioStream && audioStream.duration) ||
     '0'
   );
 
   if (!duration || !Number.isFinite(duration) || duration <= 0) {
-    throw new Error('Could not determine video duration. Is this a valid video file?');
+    throw new Error('Could not determine media duration. Is this a valid video or audio file?');
   }
 
-  const ext = path.extname(resolved).toLowerCase() || '.mp4';
+  const ext = path.extname(resolved).toLowerCase() || (videoStream ? '.mp4' : '.mp3');
+  const mediaType = videoStream ? 'video' : 'audio';
   const videoCodec = videoStream ? videoStream.codec_name : null;
   const audioCodec = audioStream ? audioStream.codec_name : null;
   const hash = getFileHash(resolved, stat);
 
-  const webExtensions = new Set(['.mp4', '.m4v', '.mov', '.webm', '.ogv']);
+  const webVideoExtensions = new Set(['.mp4', '.m4v', '.mov', '.webm', '.ogv']);
+  const webAudioExtensions = new Set(['.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg', '.oga', '.opus', '.aiff', '.aif']);
   const webCodecs = new Set(['h264', 'vp8', 'vp9', 'av1', 'hevc']);
   const browserPlayable =
-    webExtensions.has(ext) && (!videoCodec || webCodecs.has(videoCodec));
+    mediaType === 'audio'
+      ? webAudioExtensions.has(ext)
+      : webVideoExtensions.has(ext) && (!videoCodec || webCodecs.has(videoCodec));
 
   return {
     path: resolved,
     name: path.basename(resolved),
     extension: ext,
+    mediaType,
     defaultOutputDir: path.join(path.dirname(resolved), 'output'),
     hash,
     size: stat.size,
@@ -236,6 +256,10 @@ async function probeVideo(filePath) {
     formatName: info.format ? info.format.format_long_name || info.format.format_name : ext,
     videoCodec,
     audioCodec,
+    sampleRate: audioStream && audioStream.sample_rate ? parseInt(audioStream.sample_rate, 10) : null,
+    channels: audioStream && audioStream.channels ? Number(audioStream.channels) : null,
+    channelLayout: audioStream ? audioStream.channel_layout || null : null,
+    bitRate: info.format && info.format.bit_rate ? parseInt(info.format.bit_rate, 10) : null,
     width: videoStream ? videoStream.width : null,
     height: videoStream ? videoStream.height : null,
     fps: videoStream ? parseFrameRate(videoStream.avg_frame_rate || videoStream.r_frame_rate) : null,
@@ -608,7 +632,7 @@ function handleFramePreview(req, res, filePath, timeSec) {
 }
 
 // Split job runner
-function startSplitJob({ sourcePath, outputDir, segments, mode, overwrite }) {
+function startSplitJob({ sourcePath, outputDir, segments, mode, overwrite, mediaType }) {
   const resolvedSource = path.resolve(sourcePath);
   if (!fs.existsSync(resolvedSource)) {
     throw new Error(`Source file not found: ${resolvedSource}`);
@@ -618,7 +642,8 @@ function startSplitJob({ sourcePath, outputDir, segments, mode, overwrite }) {
     : path.join(path.dirname(resolvedSource), 'output');
   fs.mkdirSync(resolvedOutDir, { recursive: true });
 
-  const sourceExt = path.extname(resolvedSource) || '.mp4';
+  const isAudioOnly = mediaType === 'audio';
+  const sourceExt = path.extname(resolvedSource) || (isAudioOnly ? '.mp3' : '.mp4');
   const jobId = crypto.randomBytes(8).toString('hex');
 
   const preparedSegments = segments.map((seg, idx) => {
@@ -695,7 +720,19 @@ function startSplitJob({ sourcePath, outputDir, segments, mode, overwrite }) {
         }
 
         const args = ['-hide_banner', '-y'];
-        if (job.mode === 'copy') {
+        if (isAudioOnly) {
+          args.push(
+            '-ss', seg.start.toFixed(3),
+            '-i', resolvedSource,
+            '-t', seg.duration.toFixed(3),
+            '-vn',
+            '-map', '0:a:0'
+          );
+          if (job.mode === 'copy') {
+            args.push('-c:a', 'copy');
+          }
+          args.push('-avoid_negative_ts', 'make_zero', seg.outputPath);
+        } else if (job.mode === 'copy') {
           // Fast input seek + lossless stream copy preserving original format & codecs
           args.push(
             '-ss', seg.start.toFixed(3),
@@ -973,6 +1010,7 @@ const server = http.createServer(async (req, res) => {
         segments: body.segments,
         mode: body.mode || 'copy',
         overwrite: Boolean(body.overwrite),
+        mediaType: body.mediaType || 'video',
       });
       return sendJson(res, 200, serializeSplitJob(job));
     }

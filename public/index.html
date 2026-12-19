@@ -28,12 +28,12 @@
 
       <div class="io-controls">
         <div class="io-group">
-          <label for="sourcePathInput">Source Video</label>
+          <label for="sourcePathInput">Source Media</label>
           <div class="input-row">
             <input
               id="sourcePathInput"
               type="text"
-              placeholder="Choose or paste path to video file..."
+              placeholder="Choose or paste path to video or audio file..."
               autocomplete="off"
               spellcheck="false"
             />
@@ -75,23 +75,56 @@
     <main class="workspace">
       <!-- Left Column: Video Stage + Thumbnail Timeline -->
       <section class="stage-column">
-        <!-- Video Metadata Strip -->
+        <!-- Video / Audio Metadata Strip -->
         <div class="meta-bar" id="videoMetaBar">
-          <span class="meta-placeholder">Load a video file (any length, up to 3+ hours) to begin splitting.</span>
+          <span class="meta-placeholder">Load a video or audio file (any length, up to 3+ hours) to begin splitting.</span>
         </div>
 
-        <!-- Video Preview Stage -->
+        <!-- Video / Audio Preview Stage -->
         <div class="player-card">
           <div class="video-container" id="videoContainer">
             <video id="videoPlayer" preload="metadata" playsinline></video>
             <img id="fallbackFrame" class="fallback-frame hidden" alt="Video frame preview" />
+
+            <!-- Large Audio Visualization UI (shown for audio-only files) -->
+            <div id="audioStage" class="audio-stage hidden" aria-label="Audio visualization">
+              <div class="audio-stage-header">
+                <div class="audio-stage-title">
+                  <div class="audio-badge-icon" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M9 18V5l12-2v13"></path>
+                      <circle cx="6" cy="18" r="3"></circle>
+                      <circle cx="18" cy="16" r="3"></circle>
+                    </svg>
+                  </div>
+                  <div>
+                    <div id="audioStageFilename" class="audio-stage-filename">Audio Track</div>
+                    <div id="audioStageSegment" class="audio-stage-segment">Segment #01</div>
+                  </div>
+                </div>
+                <div id="audioStageSpecs" class="audio-stage-specs"></div>
+              </div>
+
+              <div class="audio-stage-wave-wrap" id="audioStageWaveWrap">
+                <canvas id="audioStageCanvas" aria-label="Interactive audio waveform overview"></canvas>
+                <div id="audioStageHover" class="audio-stage-hover hidden">
+                  <span id="audioStageHoverTime">00:00:00.0</span>
+                </div>
+                <div id="audioStageStatus" class="audio-stage-status hidden">Analyzing audio waveform…</div>
+              </div>
+
+              <div class="audio-spectrum-wrap">
+                <canvas id="audioSpectrumCanvas" aria-label="Live audio spectrum visualizer"></canvas>
+              </div>
+            </div>
+
             <div id="emptyState" class="empty-state">
               <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2" y="4" width="20" height="16" rx="2"></rect>
                 <path d="M10 9l5 3-5 3V9z"></path>
               </svg>
-              <p>No video loaded yet</p>
-              <button id="emptyBrowseBtn" class="btn btn-primary" type="button">Choose Source Video</button>
+              <p>No video or audio loaded yet</p>
+              <button id="emptyBrowseBtn" class="btn btn-primary" type="button">Choose Source File</button>
             </div>
             <div id="fallbackNotice" class="fallback-notice hidden">
               Previewing keyframes via FFmpeg (original format will still be preserved on export)
@@ -162,8 +195,8 @@
         <div class="timeline-card">
           <div class="timeline-header">
             <div class="timeline-title-group">
-              <h2>Thumbnail Timeline</h2>
-              <span id="thumbStatusLabel" class="muted-text">Load a video to generate thumbnails</span>
+              <h2 id="timelineHeading">Thumbnail Timeline</h2>
+              <span id="thumbStatusLabel" class="muted-text">Load a video or audio file to generate timeline</span>
             </div>
             <div class="timeline-tools">
               <label class="zoom-control" for="zoomSlider">

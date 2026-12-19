@@ -15,10 +15,14 @@
     splitPollTimer: null,
     zoom: 1,
     isScrubbing: false,
+    isAudioStageScrubbing: false,
     draggingSpliceIndex: -1,
     useFallbackFrames: false,
     frameDebounceTimer: null,
     outputDirManuallySet: false,
+    audioCtx: null,
+    analyser: null,
+    spectrumRaf: null,
   };
 
   const SEGMENT_COLORS = [
@@ -45,9 +49,20 @@
     importSettingsFileInput: document.getElementById('importSettingsFileInput'),
     statusBanner: document.getElementById('statusBanner'),
     videoMetaBar: document.getElementById('videoMetaBar'),
+    videoContainer: document.getElementById('videoContainer'),
     videoPlayer: document.getElementById('videoPlayer'),
     fallbackFrame: document.getElementById('fallbackFrame'),
     fallbackNotice: document.getElementById('fallbackNotice'),
+    audioStage: document.getElementById('audioStage'),
+    audioStageFilename: document.getElementById('audioStageFilename'),
+    audioStageSegment: document.getElementById('audioStageSegment'),
+    audioStageSpecs: document.getElementById('audioStageSpecs'),
+    audioStageWaveWrap: document.getElementById('audioStageWaveWrap'),
+    audioStageCanvas: document.getElementById('audioStageCanvas'),
+    audioStageHover: document.getElementById('audioStageHover'),
+    audioStageHoverTime: document.getElementById('audioStageHoverTime'),
+    audioStageStatus: document.getElementById('audioStageStatus'),
+    audioSpectrumCanvas: document.getElementById('audioSpectrumCanvas'),
     emptyState: document.getElementById('emptyState'),
     playPauseBtn: document.getElementById('playPauseBtn'),
     playIcon: document.getElementById('playIcon'),
@@ -58,6 +73,7 @@
     prevSpliceBtn: document.getElementById('prevSpliceBtn'),
     nextSpliceBtn: document.getElementById('nextSpliceBtn'),
     spliceBtn: document.getElementById('spliceBtn'),
+    timelineHeading: document.getElementById('timelineHeading'),
     thumbStatusLabel: document.getElementById('thumbStatusLabel'),
     zoomSlider: document.getElementById('zoomSlider'),
     zoomValue: document.getElementById('zoomValue'),
@@ -318,6 +334,107 @@
   }
 
   // --- Video & Playback Controls ---
+  function isAudioMode() {
+    return Boolean(state.video && state.video.mediaType === 'audio');
+  }
+
+  function ensureAudioAnalyser() {
+    if (state.analyser || !el.videoPlayer) return;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    try {
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaElementSource(el.videoPlayer);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.82;
+      source.connect(analyser);
+      analyser.connect(ctx.destination);
+      state.audioCtx = ctx;
+      state.analyser = analyser;
+    } catch (_) {
+      // Gracefully skip live spectrum if browser restricts MediaElementSource
+    }
+  }
+
+  function renderAudioSpectrum() {
+    const canvas = el.audioSpectrumCanvas;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const cssWidth = canvas.clientWidth || 600;
+    const cssHeight = canvas.clientHeight || 52;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const bw = Math.max(1, Math.round(cssWidth * dpr));
+    const bh = Math.max(1, Math.round(cssHeight * dpr));
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssWidth, cssHeight);
+
+    const barCount = 48;
+    const gap = 3;
+    const barW = Math.max(2, (cssWidth - gap * (barCount - 1)) / barCount);
+
+    let bins = null;
+    if (state.analyser && !el.videoPlayer.paused && !el.videoPlayer.ended) {
+      bins = new Uint8Array(state.analyser.frequencyBinCount);
+      state.analyser.getByteFrequencyData(bins);
+    }
+
+    const grad = ctx.createLinearGradient(0, cssHeight, 0, 0);
+    grad.addColorStop(0, 'rgba(56, 189, 248, 0.35)');
+    grad.addColorStop(0.6, 'rgba(91, 140, 255, 0.78)');
+    grad.addColorStop(1, 'rgba(167, 139, 250, 0.95)');
+    ctx.fillStyle = grad;
+
+    for (let i = 0; i < barCount; i++) {
+      let norm = 0.04;
+      if (bins) {
+        const binIdx = Math.min(bins.length - 1, Math.floor((i / barCount) * bins.length * 0.85));
+        norm = Math.max(0.05, bins[binIdx] / 255);
+      }
+      const h = Math.max(2, norm * (cssHeight - 8));
+      const x = i * (barW + gap);
+      ctx.fillRect(x, cssHeight - h - 4, barW, h);
+    }
+  }
+
+  function startSpectrumLoop() {
+    if (state.spectrumRaf) return;
+    const tick = () => {
+      if (!isAudioMode()) {
+        state.spectrumRaf = null;
+        return;
+      }
+      renderAudioSpectrum();
+      if (!el.videoPlayer.paused && !el.videoPlayer.ended) {
+        state.spectrumRaf = requestAnimationFrame(tick);
+      } else {
+        state.spectrumRaf = null;
+      }
+    };
+    state.spectrumRaf = requestAnimationFrame(tick);
+  }
+
+  function updateAudioStageActiveSegment() {
+    if (!isAudioMode() || !el.audioStageSegment) return;
+    const segments = getSegments();
+    const cur = segments.find((s) => state.currentTime >= s.start && state.currentTime <= s.end) || segments[0];
+    if (!cur) {
+      el.audioStageSegment.textContent = '';
+      return;
+    }
+    if (cur.ignored) {
+      el.audioStageSegment.textContent = `Ignored segment (${formatTime(cur.start, false)} – ${formatTime(cur.end, false)})`;
+    } else {
+      el.audioStageSegment.textContent = `Segment #${String(cur.exportIndex + 1).padStart(2, '0')} · ${cur.trackName}`;
+    }
+  }
+
   function setPlayheadTime(sec, seekPlayer = true) {
     if (!state.video) return;
     const clamped = Math.max(0, Math.min(state.video.duration, sec));
@@ -327,6 +444,10 @@
     const pct = state.video.duration > 0 ? (clamped / state.video.duration) * 100 : 0;
     el.playhead.style.left = `${pct}%`;
     updateSpliceNavButtons();
+    if (isAudioMode()) {
+      updateAudioStageActiveSegment();
+      renderAudioStageWaveform();
+    }
 
     if (seekPlayer) {
       if (state.useFallbackFrames) {
@@ -363,6 +484,12 @@
   function togglePlayPause() {
     if (!state.video || state.useFallbackFrames) return;
     if (el.videoPlayer.paused) {
+      if (isAudioMode()) {
+        ensureAudioAnalyser();
+        if (state.audioCtx && state.audioCtx.state === 'suspended') {
+          state.audioCtx.resume().catch(() => {});
+        }
+      }
       el.videoPlayer.play().catch(() => {});
     } else {
       el.videoPlayer.pause();
@@ -616,6 +743,10 @@
     el.shiftAmountInput.disabled = !hasSplices;
     el.shiftPlusBtn.disabled = !hasSplices;
     updateSpliceNavButtons();
+    if (isAudioMode()) {
+      updateAudioStageActiveSegment();
+      renderAudioStageWaveform();
+    }
   }
 
   function renderSegments() {
@@ -634,10 +765,11 @@
       (state.splitJob && state.splitJob.status === 'running');
     el.copyTracklistBtn.disabled = !state.video || exportSegments.length === 0;
     el.exportTracklistBtn.disabled = !state.video || exportSegments.length === 0;
+    const splitNoun = isAudioMode() ? 'Audio' : 'Video';
     el.splitVideoBtn.textContent =
       exportSegments.length > 0
-        ? `Split Video (${exportSegments.length} ${exportSegments.length === 1 ? 'file' : 'files'})`
-        : 'Split Video';
+        ? `Split ${splitNoun} (${exportSegments.length} ${exportSegments.length === 1 ? 'file' : 'files'})`
+        : `Split ${splitNoun}`;
 
     if (segments.length === 0) {
       el.segmentsList.innerHTML = `<div class="segments-empty">Load a video and click <strong>Splice Here</strong> on the timeline to divide it into segments.</div>`;
@@ -772,6 +904,9 @@
     if (state.isScrubbing) {
       setPlayheadTime(getTimeFromClientX(e.clientX), true);
     }
+    if (state.isAudioStageScrubbing) {
+      setPlayheadTime(getTimeFromAudioStageX(e.clientX), true);
+    }
   });
 
   window.addEventListener('mouseup', () => {
@@ -782,7 +917,42 @@
       renderSegments();
     }
     state.isScrubbing = false;
+    state.isAudioStageScrubbing = false;
   });
+
+  function getTimeFromAudioStageX(clientX) {
+    if (!state.video || !el.audioStageWaveWrap) return 0;
+    const rect = el.audioStageWaveWrap.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return ratio * state.video.duration;
+  }
+
+  if (el.audioStageWaveWrap) {
+    el.audioStageWaveWrap.addEventListener('mousedown', (e) => {
+      if (!isAudioMode()) return;
+      state.isAudioStageScrubbing = true;
+      setPlayheadTime(getTimeFromAudioStageX(e.clientX), true);
+    });
+    el.audioStageWaveWrap.addEventListener('mousemove', (e) => {
+      if (!isAudioMode()) return;
+      const rect = el.audioStageWaveWrap.getBoundingClientRect();
+      const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+      const t = (x / rect.width) * state.video.duration;
+      el.audioStageHover.classList.remove('hidden');
+      el.audioStageHover.style.left = `${x}px`;
+      el.audioStageHoverTime.textContent = formatTime(t, true);
+      if (x > rect.width - 96) {
+        el.audioStageHoverTime.style.left = 'auto';
+        el.audioStageHoverTime.style.right = '6px';
+      } else {
+        el.audioStageHoverTime.style.left = '6px';
+        el.audioStageHoverTime.style.right = 'auto';
+      }
+    });
+    el.audioStageWaveWrap.addEventListener('mouseleave', () => {
+      el.audioStageHover.classList.add('hidden');
+    });
+  }
 
   el.timelineTrack.addEventListener('mousemove', (e) => {
     if (!state.video) return;
@@ -840,6 +1010,7 @@
       state.useFallbackFrames = false;
       el.exportProgressBox.classList.add('hidden');
 
+      const audioOnly = info.mediaType === 'audio';
       el.sourcePathInput.value = info.path;
       if (info.defaultOutputDir && (!state.outputDirManuallySet || !el.outputDirInput.value.trim())) {
         el.outputDirInput.value = info.defaultOutputDir;
@@ -847,19 +1018,46 @@
       el.emptyState.classList.add('hidden');
       el.fallbackFrame.classList.add('hidden');
       el.fallbackNotice.classList.add('hidden');
-      el.videoPlayer.classList.remove('hidden');
+
+      el.videoContainer.classList.toggle('audio-mode', audioOnly);
+      el.timelineTrack.classList.toggle('audio-mode', audioOnly);
+      el.audioStage.classList.toggle('hidden', !audioOnly);
+      el.videoPlayer.classList.toggle('hidden', audioOnly);
+      el.timelineHeading.textContent = audioOnly ? 'Audio Timeline' : 'Thumbnail Timeline';
 
       // Update metadata strip
-      const resolution = info.width && info.height ? `${info.width}×${info.height}` : 'Unknown res';
-      const codecs = [info.videoCodec, info.audioCodec].filter(Boolean).join(' / ') || 'unknown';
-      el.videoMetaBar.innerHTML = `
-        <strong>${escapeHtml(info.name)}</strong>
-        <span class="meta-pill format">${escapeHtml(info.extension.toUpperCase())}</span>
-        <span class="meta-pill">${formatTime(info.duration, false)}</span>
-        <span class="meta-pill">${resolution}${info.fps ? ` @ ${info.fps}fps` : ''}</span>
-        <span class="meta-pill">${escapeHtml(codecs)}</span>
-        <span class="meta-pill">${formatBytes(info.size)}</span>
-      `;
+      if (audioOnly) {
+        const sr = info.sampleRate ? `${(info.sampleRate / 1000).toFixed(1).replace(/\.0$/, '')} kHz` : null;
+        const ch = info.channelLayout || (info.channels ? `${info.channels}ch` : null);
+        const kbps = info.bitRate ? `${Math.round(info.bitRate / 1000)} kbps` : null;
+        const audioSpecPills = [info.audioCodec, sr, ch, kbps]
+          .filter(Boolean)
+          .map((v) => `<span class="meta-pill">${escapeHtml(v)}</span>`)
+          .join('');
+        el.videoMetaBar.innerHTML = `
+          <strong>${escapeHtml(info.name)}</strong>
+          <span class="meta-pill format">AUDIO · ${escapeHtml(info.extension.toUpperCase())}</span>
+          <span class="meta-pill">${formatTime(info.duration, false)}</span>
+          ${audioSpecPills}
+          <span class="meta-pill">${formatBytes(info.size)}</span>
+        `;
+        el.audioStageFilename.textContent = info.name;
+        el.audioStageSpecs.innerHTML = `
+          <span class="meta-pill format">${escapeHtml(info.extension.replace('.', '').toUpperCase())}</span>
+          ${audioSpecPills}
+        `;
+      } else {
+        const resolution = info.width && info.height ? `${info.width}×${info.height}` : 'Unknown res';
+        const codecs = [info.videoCodec, info.audioCodec].filter(Boolean).join(' / ') || 'unknown';
+        el.videoMetaBar.innerHTML = `
+          <strong>${escapeHtml(info.name)}</strong>
+          <span class="meta-pill format">${escapeHtml(info.extension.toUpperCase())}</span>
+          <span class="meta-pill">${formatTime(info.duration, false)}</span>
+          <span class="meta-pill">${resolution}${info.fps ? ` @ ${info.fps}fps` : ''}</span>
+          <span class="meta-pill">${escapeHtml(codecs)}</span>
+          <span class="meta-pill">${formatBytes(info.size)}</span>
+        `;
+      }
 
       // Enable controls
       el.playPauseBtn.disabled = false;
@@ -878,16 +1076,29 @@
       if (info.browserPlayable) {
         el.videoPlayer.src = `/api/stream?path=${encodeURIComponent(info.path)}`;
         el.videoPlayer.load();
-      } else {
+      } else if (!audioOnly) {
         el.videoPlayer.removeAttribute('src');
         activateFallbackMode();
+      } else {
+        el.videoPlayer.src = `/api/stream?path=${encodeURIComponent(info.path)}`;
+        el.videoPlayer.load();
       }
 
       renderTimeRuler();
       parseTrackList();
       updateFilenamePreview();
       renderSegments();
-      startThumbnails(info);
+      if (audioOnly) {
+        if (state.thumbPollTimer) {
+          clearInterval(state.thumbPollTimer);
+          state.thumbPollTimer = null;
+        }
+        el.thumbStatusLabel.textContent = 'Zoomable audio waveform';
+        updateAudioStageActiveSegment();
+        renderAudioSpectrum();
+      } else {
+        startThumbnails(info);
+      }
       startWaveform(info);
       showBanner(`Loaded "${info.name}" (${formatTime(info.duration, false)}). Scrub the timeline and click Splice Here to mark cuts.`, 'success');
       return true;
@@ -946,6 +1157,105 @@
   }
 
   // --- Audio Waveform ---
+  function renderAudioStageWaveform() {
+    if (!isAudioMode() || !el.audioStageCanvas) return;
+    const canvas = el.audioStageCanvas;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const cssWidth = canvas.clientWidth || 700;
+    const cssHeight = canvas.clientHeight || 160;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const bw = Math.max(1, Math.round(cssWidth * dpr));
+    const bh = Math.max(1, Math.round(cssHeight * dpr));
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssWidth, cssHeight);
+
+    const dur = state.video ? state.video.duration : 0;
+    const segments = getSegments();
+
+    // Soft segment background shading
+    if (dur > 0) {
+      for (const seg of segments) {
+        const x0 = (seg.start / dur) * cssWidth;
+        const w = ((seg.end - seg.start) / dur) * cssWidth;
+        if (seg.ignored) {
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.32)';
+        } else {
+          ctx.fillStyle = seg.color.replace(/0\.34\)$/, '0.12)');
+        }
+        ctx.fillRect(x0, 0, w, cssHeight);
+      }
+    }
+
+    const midY = cssHeight / 2;
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, midY);
+    ctx.lineTo(cssWidth, midY);
+    ctx.stroke();
+
+    // Waveform bars (played region highlighted vs unplayed)
+    const peaks = state.waveformPeaks;
+    const playX = dur > 0 ? (state.currentTime / dur) * cssWidth : 0;
+
+    if (peaks && peaks.length > 0) {
+      const maxHalfH = midY - 10;
+      const numBars = Math.max(1, Math.floor(cssWidth / 2.5));
+      const peaksPerBar = peaks.length / numBars;
+
+      const playedGrad = ctx.createLinearGradient(0, 8, 0, cssHeight - 8);
+      playedGrad.addColorStop(0, '#38bdf8');
+      playedGrad.addColorStop(0.5, '#818cf8');
+      playedGrad.addColorStop(1, '#38bdf8');
+
+      const unplayedGrad = ctx.createLinearGradient(0, 8, 0, cssHeight - 8);
+      unplayedGrad.addColorStop(0, 'rgba(91, 140, 255, 0.42)');
+      unplayedGrad.addColorStop(0.5, 'rgba(148, 163, 184, 0.35)');
+      unplayedGrad.addColorStop(1, 'rgba(91, 140, 255, 0.42)');
+
+      for (let b = 0; b < numBars; b++) {
+        const startIdx = Math.floor(b * peaksPerBar);
+        const endIdx = Math.min(peaks.length, Math.max(startIdx + 1, Math.floor((b + 1) * peaksPerBar)));
+        let peak = 0;
+        for (let i = startIdx; i < endIdx; i++) {
+          if (peaks[i] > peak) peak = peaks[i];
+        }
+        const x = b * 2.5;
+        const halfH = Math.max(1.5, peak * maxHalfH);
+        ctx.fillStyle = x <= playX ? playedGrad : unplayedGrad;
+        ctx.fillRect(x, midY - halfH, 1.8, halfH * 2);
+      }
+    }
+
+    // Splice markers
+    if (dur > 0) {
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.5;
+      for (const t of state.splices) {
+        const sx = (t / dur) * cssWidth;
+        ctx.beginPath();
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, cssHeight);
+        ctx.stroke();
+      }
+
+      // Playhead
+      ctx.strokeStyle = '#ff4d6d';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(playX, 0);
+      ctx.lineTo(playX, cssHeight);
+      ctx.stroke();
+    }
+  }
+
   function renderWaveform() {
     const canvas = el.waveformCanvas;
     if (!canvas) return;
@@ -953,7 +1263,7 @@
     if (!ctx) return;
 
     const cssWidth = el.timelineTrack.clientWidth || 800;
-    const cssHeight = 44;
+    const cssHeight = isAudioMode() ? 96 : 44;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const maxBackingWidth = 16000;
     const backingWidth = Math.max(1, Math.min(Math.round(cssWidth * dpr), maxBackingWidth));
@@ -1043,23 +1353,39 @@
         if (data.status === 'done') {
           state.waveformPeaks = data.peaks || [];
           el.waveformLabel.classList.add('hidden');
+          if (el.audioStageStatus) el.audioStageStatus.classList.add('hidden');
           renderWaveform();
+          renderAudioStageWaveform();
           return true;
         }
         if (data.status === 'no_audio') {
           el.waveformLabel.textContent = 'No audio track detected';
           el.waveformLabel.classList.remove('hidden');
+          if (el.audioStageStatus) {
+            el.audioStageStatus.textContent = 'No audio track detected';
+            el.audioStageStatus.classList.remove('hidden');
+          }
           return true;
         }
         if (data.status === 'error') {
-          el.waveformLabel.textContent = data.error
+          const msg = data.error
             ? `Audio waveform error: ${data.error}`
             : 'Audio waveform unavailable';
+          el.waveformLabel.textContent = msg;
           el.waveformLabel.classList.remove('hidden');
+          if (el.audioStageStatus) {
+            el.audioStageStatus.textContent = msg;
+            el.audioStageStatus.classList.remove('hidden');
+          }
           return true;
         }
         const pct = Math.round((data.progress || 0) * 100);
-        el.waveformLabel.textContent = `Analyzing audio waveform… ${pct}%`;
+        const progressMsg = `Analyzing audio waveform… ${pct}%`;
+        el.waveformLabel.textContent = progressMsg;
+        if (el.audioStageStatus && isAudioMode()) {
+          el.audioStageStatus.textContent = progressMsg;
+          el.audioStageStatus.classList.remove('hidden');
+        }
         return false;
       };
 
@@ -1113,6 +1439,7 @@
           outputDir,
           mode,
           overwrite,
+          mediaType: state.video.mediaType || 'video',
           segments: segments.map((s) => ({
             start: s.start,
             end: s.end,
@@ -1498,11 +1825,20 @@
       setPlayheadTime(el.videoPlayer.currentTime, false);
     }
   });
-  el.videoPlayer.addEventListener('play', updatePlayButtonIcon);
-  el.videoPlayer.addEventListener('pause', updatePlayButtonIcon);
-  el.videoPlayer.addEventListener('ended', updatePlayButtonIcon);
+  el.videoPlayer.addEventListener('play', () => {
+    updatePlayButtonIcon();
+    if (isAudioMode()) startSpectrumLoop();
+  });
+  el.videoPlayer.addEventListener('pause', () => {
+    updatePlayButtonIcon();
+    if (isAudioMode()) renderAudioSpectrum();
+  });
+  el.videoPlayer.addEventListener('ended', () => {
+    updatePlayButtonIcon();
+    if (isAudioMode()) renderAudioSpectrum();
+  });
   el.videoPlayer.addEventListener('error', () => {
-    if (state.video && !state.useFallbackFrames) {
+    if (state.video && !isAudioMode() && !state.useFallbackFrames) {
       activateFallbackMode();
     }
   });
@@ -1642,6 +1978,10 @@
     if (state.video) {
       renderTimeRuler();
       renderWaveform();
+      if (isAudioMode()) {
+        renderAudioStageWaveform();
+        renderAudioSpectrum();
+      }
     }
   });
 
