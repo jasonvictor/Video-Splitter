@@ -10,9 +10,11 @@ const ROOT_DIR = __dirname;
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const DEFAULT_OUTPUT_DIR = path.join(ROOT_DIR, 'output');
 const CACHE_DIR = path.join(ROOT_DIR, '.cache', 'thumbs');
+const WAVEFORM_CACHE_DIR = path.join(ROOT_DIR, '.cache', 'waveforms');
 
 fs.mkdirSync(DEFAULT_OUTPUT_DIR, { recursive: true });
 fs.mkdirSync(CACHE_DIR, { recursive: true });
+fs.mkdirSync(WAVEFORM_CACHE_DIR, { recursive: true });
 
 // Locate ffmpeg & ffprobe reliably even when launched from Finder without Homebrew in PATH
 function findBinary(name) {
@@ -34,6 +36,7 @@ const FFPROBE_BIN = findBinary('ffprobe');
 
 // Track active background jobs
 const thumbJobs = new Map();
+const waveformJobs = new Map();
 const splitJobs = new Map();
 
 const MIME_TYPES = {
@@ -355,6 +358,150 @@ function serializeThumbJob(job) {
       url: it.url,
       ready: it.ready,
     })),
+  };
+}
+
+// Fast audio waveform peak extraction (streams mono 1000Hz s16le PCM from ffmpeg)
+function startWaveformJob(filePath, hash, duration, hasAudio) {
+  const BUCKETS = 3000;
+  const SAMPLE_RATE = 8000;
+  const jobId = `${hash}_${BUCKETS}`;
+
+  const existing = waveformJobs.get(jobId);
+  if (existing && (existing.status === 'running' || existing.status === 'done' || existing.status === 'no_audio')) {
+    return existing;
+  }
+
+  if (hasAudio === false) {
+    const noAudioJob = {
+      jobId,
+      status: 'no_audio',
+      progress: 1,
+      peaks: [],
+      error: null,
+    };
+    waveformJobs.set(jobId, noAudioJob);
+    return noAudioJob;
+  }
+
+  const cacheFile = path.join(WAVEFORM_CACHE_DIR, `${jobId}.json`);
+  if (fs.existsSync(cacheFile)) {
+    try {
+      const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+      if (Array.isArray(cached.peaks) && cached.peaks.length > 0) {
+        const doneJob = {
+          jobId,
+          status: 'done',
+          progress: 1,
+          peaks: cached.peaks,
+          error: null,
+        };
+        waveformJobs.set(jobId, doneJob);
+        return doneJob;
+      }
+    } catch (_) {}
+  }
+
+  const job = {
+    jobId,
+    status: 'running',
+    progress: 0,
+    peaks: [],
+    error: null,
+  };
+  waveformJobs.set(jobId, job);
+
+  const expectedSamples = Math.max(1, Math.round(duration * SAMPLE_RATE));
+  const samplesPerBucket = expectedSamples / BUCKETS;
+  const rawPeaks = new Float32Array(BUCKETS);
+  let sampleIndex = 0;
+  let leftoverByte = null;
+
+  const proc = spawn(FFMPEG_BIN, [
+    '-hide_banner',
+    '-loglevel', 'error',
+    '-i', filePath,
+    '-vn',
+    '-map', '0:a:0',
+    '-ac', '1',
+    '-ar', String(SAMPLE_RATE),
+    '-f', 's16le',
+    'pipe:1',
+  ]);
+
+  let stderrTail = '';
+  proc.stderr.on('data', (chunk) => {
+    stderrTail = (stderrTail + chunk.toString()).slice(-1000);
+  });
+
+  proc.stdout.on('data', (chunk) => {
+    let buf = chunk;
+    if (leftoverByte !== null) {
+      buf = Buffer.concat([leftoverByte, chunk]);
+      leftoverByte = null;
+    }
+    if (buf.length % 2 === 1) {
+      leftoverByte = buf.subarray(buf.length - 1);
+      buf = buf.subarray(0, buf.length - 1);
+    }
+
+    for (let i = 0; i < buf.length; i += 2) {
+      const val = Math.abs(buf.readInt16LE(i)) / 32768;
+      const bucket = Math.min(BUCKETS - 1, Math.floor(sampleIndex / samplesPerBucket));
+      if (val > rawPeaks[bucket]) rawPeaks[bucket] = val;
+      sampleIndex++;
+    }
+    job.progress = Math.min(0.99, sampleIndex / expectedSamples);
+  });
+
+  proc.on('close', (code) => {
+    if (sampleIndex === 0) {
+      if (code === 0 || /matches no streams/i.test(stderrTail)) {
+        job.status = 'no_audio';
+        job.progress = 1;
+        job.peaks = [];
+      } else {
+        job.status = 'error';
+        job.error = stderrTail.trim() || `ffmpeg exited with code ${code}`;
+      }
+      return;
+    }
+
+    // Normalize peaks to 0..1 (rounded to 3 decimals for compact JSON)
+    let maxPeak = 0;
+    for (let i = 0; i < BUCKETS; i++) {
+      if (rawPeaks[i] > maxPeak) maxPeak = rawPeaks[i];
+    }
+    const scale = maxPeak > 0.001 ? 1 / maxPeak : 1;
+    const normalized = new Array(BUCKETS);
+    for (let i = 0; i < BUCKETS; i++) {
+      normalized[i] = Math.round(rawPeaks[i] * scale * 1000) / 1000;
+    }
+
+    job.peaks = normalized;
+    job.progress = 1;
+    job.status = 'done';
+
+    try {
+      fs.writeFileSync(cacheFile, JSON.stringify({ peaks: normalized }));
+    } catch (_) {}
+  });
+
+  proc.on('error', (err) => {
+    job.status = 'error';
+    job.error = err.message;
+  });
+
+  return job;
+}
+
+function serializeWaveformJob(job) {
+  return {
+    jobId: job.jobId,
+    status: job.status,
+    progress: job.progress,
+    peaks: job.status === 'done' ? job.peaks : [],
+    error: job.error,
   };
 }
 
@@ -792,6 +939,27 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'public, max-age=86400',
       });
       return fs.createReadStream(filePath).pipe(res);
+    }
+
+    if (pathname === '/api/waveform/start' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      if (!body.path || !body.hash || !body.duration) {
+        return sendJson(res, 400, { error: 'Missing required fields: path, hash, duration' });
+      }
+      const job = startWaveformJob(
+        path.resolve(body.path),
+        String(body.hash),
+        Number(body.duration),
+        body.hasAudio !== false
+      );
+      return sendJson(res, 200, serializeWaveformJob(job));
+    }
+
+    if (pathname.startsWith('/api/waveform/status/') && req.method === 'GET') {
+      const jobId = decodeURIComponent(pathname.replace('/api/waveform/status/', ''));
+      const job = waveformJobs.get(jobId);
+      if (!job) return sendJson(res, 404, { error: 'Waveform job not found' });
+      return sendJson(res, 200, serializeWaveformJob(job));
     }
 
     if (pathname === '/api/split' && req.method === 'POST') {

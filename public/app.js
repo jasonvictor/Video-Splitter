@@ -9,6 +9,8 @@
     detectedTimestamps: [], // [{ time, name }] when pasted tracklist includes timestamps
     thumbJob: null,
     thumbPollTimer: null,
+    waveformPeaks: [],
+    waveformPollTimer: null,
     splitJob: null,
     splitPollTimer: null,
     zoom: 1,
@@ -64,6 +66,8 @@
     timelineTrack: document.getElementById('timelineTrack'),
     timeRuler: document.getElementById('timeRuler'),
     filmstrip: document.getElementById('filmstrip'),
+    waveformCanvas: document.getElementById('waveformCanvas'),
+    waveformLabel: document.getElementById('waveformLabel'),
     segmentsOverlay: document.getElementById('segmentsOverlay'),
     markersLayer: document.getElementById('markersLayer'),
     hoverIndicator: document.getElementById('hoverIndicator'),
@@ -805,6 +809,7 @@
     el.zoomValue.textContent = `${state.zoom}x`;
     el.timelineTrack.style.width = `${state.zoom * 100}%`;
     renderTimeRuler();
+    renderWaveform();
   });
 
   // --- Loading a Source Video ---
@@ -880,6 +885,7 @@
       updateFilenamePreview();
       renderSegments();
       startThumbnails(info);
+      startWaveform(info);
       showBanner(`Loaded "${info.name}" (${formatTime(info.duration, false)}). Scrub the timeline and click Splice Here to mark cuts.`, 'success');
     } catch (err) {
       showBanner(`Failed to load video: ${err.message}`, 'error');
@@ -931,6 +937,148 @@
       }
     } catch (err) {
       el.thumbStatusLabel.textContent = `Thumbnail error: ${err.message}`;
+    }
+  }
+
+  // --- Audio Waveform ---
+  function renderWaveform() {
+    const canvas = el.waveformCanvas;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const cssWidth = el.timelineTrack.clientWidth || 800;
+    const cssHeight = 44;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const maxBackingWidth = 16000;
+    const backingWidth = Math.max(1, Math.min(Math.round(cssWidth * dpr), maxBackingWidth));
+    const backingHeight = Math.max(1, Math.round(cssHeight * dpr));
+
+    if (canvas.width !== backingWidth || canvas.height !== backingHeight) {
+      canvas.width = backingWidth;
+      canvas.height = backingHeight;
+    }
+
+    ctx.setTransform(backingWidth / cssWidth, 0, 0, backingHeight / cssHeight, 0, 0);
+    ctx.clearRect(0, 0, cssWidth, cssHeight);
+
+    const midY = cssHeight / 2;
+    // Subtle center baseline
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.18)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, midY);
+    ctx.lineTo(cssWidth, midY);
+    ctx.stroke();
+
+    const peaks = state.waveformPeaks;
+    if (!peaks || peaks.length === 0) return;
+
+    const grad = ctx.createLinearGradient(0, 2, 0, cssHeight - 2);
+    grad.addColorStop(0, '#38bdf8');
+    grad.addColorStop(0.5, '#60a5fa');
+    grad.addColorStop(1, '#38bdf8');
+    ctx.fillStyle = grad;
+
+    const maxHalfH = midY - 3;
+    // Draw 1 bar per ~2 CSS pixels (downsampling or stretching smoothly across zoom levels)
+    const barStep = cssWidth / peaks.length;
+    if (barStep >= 1.5) {
+      const barWidth = Math.max(1, barStep - 0.5);
+      for (let i = 0; i < peaks.length; i++) {
+        const amp = peaks[i];
+        const halfH = Math.max(1, amp * maxHalfH);
+        ctx.fillRect(i * barStep, midY - halfH, barWidth, halfH * 2);
+      }
+    } else {
+      const numBars = Math.max(1, Math.floor(cssWidth / 2));
+      const peaksPerBar = peaks.length / numBars;
+      for (let b = 0; b < numBars; b++) {
+        const startIdx = Math.floor(b * peaksPerBar);
+        const endIdx = Math.min(peaks.length, Math.max(startIdx + 1, Math.floor((b + 1) * peaksPerBar)));
+        let peak = 0;
+        for (let i = startIdx; i < endIdx; i++) {
+          if (peaks[i] > peak) peak = peaks[i];
+        }
+        const halfH = Math.max(1, peak * maxHalfH);
+        ctx.fillRect(b * 2, midY - halfH, 1.5, halfH * 2);
+      }
+    }
+  }
+
+  async function startWaveform(info) {
+    if (state.waveformPollTimer) {
+      clearInterval(state.waveformPollTimer);
+      state.waveformPollTimer = null;
+    }
+    state.waveformPeaks = [];
+    renderWaveform();
+
+    if (!info.audioCodec) {
+      el.waveformLabel.textContent = 'No audio track detected';
+      el.waveformLabel.classList.remove('hidden');
+      return;
+    }
+
+    el.waveformLabel.textContent = 'Analyzing audio waveform…';
+    el.waveformLabel.classList.remove('hidden');
+
+    try {
+      const job = await api('/api/waveform/start', {
+        method: 'POST',
+        body: JSON.stringify({
+          path: info.path,
+          hash: info.hash,
+          duration: info.duration,
+          hasAudio: Boolean(info.audioCodec),
+        }),
+      });
+
+      const applyJob = (data) => {
+        if (data.status === 'done') {
+          state.waveformPeaks = data.peaks || [];
+          el.waveformLabel.classList.add('hidden');
+          renderWaveform();
+          return true;
+        }
+        if (data.status === 'no_audio') {
+          el.waveformLabel.textContent = 'No audio track detected';
+          el.waveformLabel.classList.remove('hidden');
+          return true;
+        }
+        if (data.status === 'error') {
+          el.waveformLabel.textContent = data.error
+            ? `Audio waveform error: ${data.error}`
+            : 'Audio waveform unavailable';
+          el.waveformLabel.classList.remove('hidden');
+          return true;
+        }
+        const pct = Math.round((data.progress || 0) * 100);
+        el.waveformLabel.textContent = `Analyzing audio waveform… ${pct}%`;
+        return false;
+      };
+
+      if (!applyJob(job)) {
+        state.waveformPollTimer = setInterval(async () => {
+          try {
+            const updated = await api(`/api/waveform/status/${encodeURIComponent(job.jobId)}`);
+            if (applyJob(updated)) {
+              clearInterval(state.waveformPollTimer);
+              state.waveformPollTimer = null;
+            }
+          } catch (err) {
+            clearInterval(state.waveformPollTimer);
+            state.waveformPollTimer = null;
+            el.waveformLabel.textContent = `Audio waveform unavailable (${err.message})`;
+          }
+        }, 400);
+      }
+    } catch (err) {
+      const needsRestart = /\b(404|405)\b/.test(err.message);
+      el.waveformLabel.textContent = needsRestart
+        ? 'Restart Video Splitter server to enable audio waveform'
+        : `Audio waveform unavailable (${err.message})`;
+      el.waveformLabel.classList.remove('hidden');
     }
   }
 
@@ -1262,7 +1410,10 @@
   });
 
   window.addEventListener('resize', () => {
-    if (state.video) renderTimeRuler();
+    if (state.video) {
+      renderTimeRuler();
+      renderWaveform();
+    }
   });
 
   // --- Initial Boot ---

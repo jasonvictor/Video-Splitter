@@ -559,7 +559,7 @@ kbd {
 .timeline-track {
   position: relative;
   min-width: 100%;
-  height: 128px;
+  height: 172px;
   cursor: crosshair;
 }
 
@@ -629,6 +629,32 @@ kbd {
 @keyframes shimmer {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
+}
+
+/* Audio Waveform Strip */
+.waveform-strip {
+  position: relative;
+  height: 44px;
+  background: #0d111a;
+  border-top: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.waveform-strip canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.waveform-label {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  color: var(--text-muted);
+  pointer-events: none;
 }
 
 /* Segments Band below filmstrip */
