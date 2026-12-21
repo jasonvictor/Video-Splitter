@@ -85,9 +85,15 @@
     timelineTrack: document.getElementById('timelineTrack'),
     timeRuler: document.getElementById('timeRuler'),
     filmstrip: document.getElementById('filmstrip'),
+    waveformStrip: document.getElementById('waveformStrip'),
     waveformCanvas: document.getElementById('waveformCanvas'),
     waveformLabel: document.getElementById('waveformLabel'),
     segmentsOverlay: document.getElementById('segmentsOverlay'),
+    sidebarResizer: document.getElementById('sidebarResizer'),
+    playerResizer: document.getElementById('playerResizer'),
+    timelineResizer: document.getElementById('timelineResizer'),
+    segmentsResizer: document.getElementById('segmentsResizer'),
+    workspace: document.querySelector('.workspace'),
     markersLayer: document.getElementById('markersLayer'),
     hoverIndicator: document.getElementById('hoverIndicator'),
     hoverTooltip: document.getElementById('hoverTooltip'),
@@ -1263,7 +1269,7 @@
     if (!ctx) return;
 
     const cssWidth = el.timelineTrack.clientWidth || 800;
-    const cssHeight = isAudioMode() ? 96 : 44;
+    const cssHeight = (el.waveformStrip && el.waveformStrip.clientHeight) || (isAudioMode() ? 96 : 44);
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const maxBackingWidth = 16000;
     const backingWidth = Math.max(1, Math.min(Math.round(cssWidth * dpr), maxBackingWidth));
@@ -1974,7 +1980,84 @@
     }
   });
 
-  window.addEventListener('resize', () => {
+  // --- Resizable Panels (persisted to localStorage) ---
+  const LAYOUT_STORAGE_KEY = 'videoSplitterLayout';
+  let savedLayout = {};
+
+  function loadSavedLayout() {
+    try {
+      const raw = window.localStorage && window.localStorage.getItem(LAYOUT_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') savedLayout = parsed;
+      }
+    } catch (_) {}
+  }
+
+  function persistLayout() {
+    try {
+      if (window.localStorage) {
+        window.localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(savedLayout));
+      }
+    } catch (_) {}
+  }
+
+  function applySidebarWidth(widthPx) {
+    if (!el.workspace) return;
+    if (!widthPx) {
+      el.workspace.style.removeProperty('--sidebar-width');
+      delete savedLayout.sidebarWidth;
+      return;
+    }
+    const maxSidebar = Math.max(320, Math.min(760, (el.workspace.clientWidth || window.innerWidth) - 420));
+    const clamped = Math.round(Math.max(280, Math.min(maxSidebar, widthPx)));
+    el.workspace.style.setProperty('--sidebar-width', `${clamped}px`);
+    savedLayout.sidebarWidth = clamped;
+  }
+
+  function applyPlayerHeight(heightPx) {
+    if (!el.videoContainer) return;
+    if (!heightPx) {
+      el.videoContainer.classList.remove('custom-height');
+      el.videoContainer.style.removeProperty('height');
+      delete savedLayout.playerHeight;
+      return;
+    }
+    const maxH = Math.max(320, Math.min(820, Math.round(window.innerHeight * 0.85)));
+    const clamped = Math.round(Math.max(180, Math.min(maxH, heightPx)));
+    el.videoContainer.classList.add('custom-height');
+    el.videoContainer.style.height = `${clamped}px`;
+    savedLayout.playerHeight = clamped;
+  }
+
+  function applyTimelineHeight(heightPx) {
+    if (!el.timelineTrack) return;
+    if (!heightPx) {
+      el.timelineTrack.style.removeProperty('height');
+      delete savedLayout.timelineHeight;
+      return;
+    }
+    const clamped = Math.round(Math.max(120, Math.min(440, heightPx)));
+    el.timelineTrack.style.height = `${clamped}px`;
+    savedLayout.timelineHeight = clamped;
+  }
+
+  function applySegmentsHeight(heightPx) {
+    if (!el.segmentsList) return;
+    if (!heightPx) {
+      el.segmentsList.style.removeProperty('--segments-height');
+      el.segmentsList.style.removeProperty('--segments-max-height');
+      delete savedLayout.segmentsHeight;
+      return;
+    }
+    const maxH = Math.max(260, Math.min(780, Math.round(window.innerHeight * 0.78)));
+    const clamped = Math.round(Math.max(140, Math.min(maxH, heightPx)));
+    el.segmentsList.style.setProperty('--segments-height', `${clamped}px`);
+    el.segmentsList.style.setProperty('--segments-max-height', `${clamped}px`);
+    savedLayout.segmentsHeight = clamped;
+  }
+
+  function refreshCanvasesAfterResize() {
     if (state.video) {
       renderTimeRuler();
       renderWaveform();
@@ -1983,10 +2066,118 @@
         renderAudioSpectrum();
       }
     }
+  }
+
+  function bindResizer(handleEl, orientation, onStart, onMove, onReset) {
+    if (!handleEl) return;
+    const bodyClass = orientation === 'vertical' ? 'is-resizing-col' : 'is-resizing-row';
+
+    handleEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      handleEl.classList.add('resizing');
+      document.body.classList.add(bodyClass);
+      const startCtx = onStart(e);
+
+      const handleMove = (ev) => {
+        onMove(ev, startCtx);
+        refreshCanvasesAfterResize();
+      };
+
+      const handleUp = () => {
+        handleEl.classList.remove('resizing');
+        document.body.classList.remove(bodyClass);
+        window.removeEventListener('pointermove', handleMove);
+        window.removeEventListener('pointerup', handleUp);
+        window.removeEventListener('pointercancel', handleUp);
+        persistLayout();
+        refreshCanvasesAfterResize();
+      };
+
+      window.addEventListener('pointermove', handleMove);
+      window.addEventListener('pointerup', handleUp);
+      window.addEventListener('pointercancel', handleUp);
+    });
+
+    handleEl.addEventListener('dblclick', () => {
+      onReset();
+      persistLayout();
+      refreshCanvasesAfterResize();
+    });
+  }
+
+  function initPanelResizers() {
+    loadSavedLayout();
+    if (savedLayout.sidebarWidth) applySidebarWidth(savedLayout.sidebarWidth);
+    if (savedLayout.playerHeight) applyPlayerHeight(savedLayout.playerHeight);
+    if (savedLayout.timelineHeight) applyTimelineHeight(savedLayout.timelineHeight);
+    if (savedLayout.segmentsHeight) applySegmentsHeight(savedLayout.segmentsHeight);
+
+    bindResizer(
+      el.sidebarResizer,
+      'vertical',
+      (e) => {
+        const sidebarEl = document.querySelector('.sidebar-column');
+        return {
+          startX: e.clientX,
+          startWidth: sidebarEl ? sidebarEl.getBoundingClientRect().width : 400,
+        };
+      },
+      (e, ctx) => {
+        // Dragging left widens the right sidebar; dragging right narrows it
+        applySidebarWidth(ctx.startWidth + (ctx.startX - e.clientX));
+      },
+      () => applySidebarWidth(null)
+    );
+
+    bindResizer(
+      el.playerResizer,
+      'horizontal',
+      (e) => ({
+        startY: e.clientY,
+        startHeight: el.videoContainer ? el.videoContainer.getBoundingClientRect().height : 360,
+      }),
+      (e, ctx) => {
+        applyPlayerHeight(ctx.startHeight + (e.clientY - ctx.startY));
+      },
+      () => applyPlayerHeight(null)
+    );
+
+    bindResizer(
+      el.timelineResizer,
+      'horizontal',
+      (e) => ({
+        startY: e.clientY,
+        startHeight: el.timelineTrack ? el.timelineTrack.getBoundingClientRect().height : 172,
+      }),
+      (e, ctx) => {
+        applyTimelineHeight(ctx.startHeight + (e.clientY - ctx.startY));
+      },
+      () => applyTimelineHeight(null)
+    );
+
+    bindResizer(
+      el.segmentsResizer,
+      'horizontal',
+      (e) => ({
+        startY: e.clientY,
+        startHeight: el.segmentsList ? el.segmentsList.getBoundingClientRect().height : 280,
+      }),
+      (e, ctx) => {
+        applySegmentsHeight(ctx.startHeight + (e.clientY - ctx.startY));
+      },
+      () => applySegmentsHeight(null)
+    );
+  }
+
+  window.addEventListener('resize', () => {
+    if (savedLayout.sidebarWidth) applySidebarWidth(savedLayout.sidebarWidth);
+    refreshCanvasesAfterResize();
   });
 
   // --- Initial Boot ---
   async function init() {
+    initPanelResizers();
     try {
       const cfg = await api('/api/config');
       if (cfg.ffmpeg && cfg.ffmpeg.available) {

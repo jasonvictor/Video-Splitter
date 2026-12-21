@@ -14,6 +14,7 @@ A zero-dependency local web application for splitting large video and audio file
   - Sequential numbering is maintained automatically (`01`, `02`, `03`…).
 - **Interactive timeline & splice tools**:
   - Scrub across thumbnails and the audio waveform, zoom in (`1x`–`20x`) for precision, click **Splice Here** (`S`), jump between cuts with **Prev** / **Next** splice buttons (`[` / `]`), drag splice markers to fine-tune, or double-click a marker to remove it.
+  - **Resizable workspace panels**: Drag the dividers between the preview stage, sidebar, timeline, and segments list to fit any monitor size (double-click any divider to reset; sizes are saved automatically).
   - Quick `-15s` / `-5s` / `+5s` / `+15s` transport skip buttons and `0.5x`–`4x` playback speed control.
   - **Shift all splices** forward or backward by any number of seconds.
   - **Ignore first / last segment** checkboxes to trim off pre-roll or trailing media without shifting your track numbering.

@@ -294,17 +294,103 @@ kbd {
 /* Main Workspace Grid */
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 400px;
-  gap: 16px;
+  grid-template-columns: minmax(0, 1fr) 10px var(--sidebar-width, 400px);
+  gap: 0;
   padding: 16px 20px 24px;
   flex: 1;
   align-items: start;
 }
 
-@media (max-width: 1120px) {
+@media (max-width: 960px) {
   .workspace {
     grid-template-columns: 1fr;
+    gap: 16px;
   }
+
+  .panel-resizer-v {
+    display: none;
+  }
+}
+
+/* Draggable Panel Resizers */
+.panel-resizer {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  z-index: 4;
+}
+
+.panel-resizer::after {
+  content: "";
+  border-radius: 999px;
+  background: var(--border-strong);
+  opacity: 0.55;
+  transition: background 0.15s ease, opacity 0.15s ease, transform 0.15s ease;
+}
+
+.panel-resizer:hover::after,
+.panel-resizer.resizing::after {
+  background: var(--accent);
+  opacity: 1;
+}
+
+.panel-resizer-v {
+  width: 10px;
+  align-self: stretch;
+  cursor: col-resize;
+  margin: 0 3px;
+}
+
+.panel-resizer-v::after {
+  width: 3px;
+  height: 44px;
+}
+
+.panel-resizer-v:hover::after,
+.panel-resizer-v.resizing::after {
+  height: 72px;
+}
+
+.panel-resizer-h {
+  height: 10px;
+  width: 100%;
+  cursor: row-resize;
+  margin: -4px 0;
+}
+
+.panel-resizer-h::after {
+  width: 48px;
+  height: 3px;
+}
+
+.panel-resizer-h:hover::after,
+.panel-resizer-h.resizing::after {
+  width: 84px;
+}
+
+.panel-resizer-compact {
+  margin: 0;
+  height: 9px;
+  background: rgba(17, 20, 28, 0.45);
+  border-top: 1px solid var(--border);
+}
+
+body.is-resizing-col,
+body.is-resizing-col * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+body.is-resizing-row,
+body.is-resizing-row * {
+  cursor: row-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
 }
 
 /* Left Stage Column */
@@ -370,6 +456,11 @@ kbd {
   aspect-ratio: auto;
   height: 320px;
   background: radial-gradient(circle at 20% 0%, #152238 0%, #0a0e17 65%, #07090f 100%);
+}
+
+.video-container.custom-height {
+  aspect-ratio: auto;
+  max-height: none;
 }
 
 /* Large Audio Visualization Stage */
@@ -696,6 +787,8 @@ kbd {
   position: relative;
   min-width: 100%;
   height: 172px;
+  display: flex;
+  flex-direction: column;
   cursor: crosshair;
 }
 
@@ -708,13 +801,15 @@ kbd {
 }
 
 .timeline-track.audio-mode .waveform-strip {
-  height: 96px;
+  flex: 1 1 0;
+  min-height: 72px;
   border-top: none;
 }
 
 .time-ruler {
   position: relative;
   height: 24px;
+  flex: 0 0 24px;
   background: #131722;
   border-bottom: 1px solid var(--border);
   overflow: hidden;
@@ -736,7 +831,8 @@ kbd {
 
 .filmstrip {
   position: relative;
-  height: 76px;
+  flex: 1.65 1 0;
+  min-height: 52px;
   display: flex;
   align-items: stretch;
   background: #0a0c12;
@@ -783,7 +879,8 @@ kbd {
 /* Audio Waveform Strip */
 .waveform-strip {
   position: relative;
-  height: 44px;
+  flex: 1 1 0;
+  min-height: 36px;
   background: #0d111a;
   border-top: 1px solid var(--border);
   overflow: hidden;
@@ -810,6 +907,7 @@ kbd {
 .segments-overlay {
   position: relative;
   height: 28px;
+  flex: 0 0 28px;
   background: #10131c;
   border-top: 1px solid var(--border);
 }
@@ -1093,7 +1191,8 @@ kbd {
 }
 
 .segments-list {
-  max-height: 310px;
+  height: var(--segments-height, auto);
+  max-height: var(--segments-max-height, 310px);
   overflow-y: auto;
   scrollbar-color: var(--border-strong) var(--bg-panel);
   scrollbar-width: thin;

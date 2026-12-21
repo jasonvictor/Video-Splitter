@@ -191,6 +191,16 @@
           </div>
         </div>
 
+        <!-- Horizontal resizer between preview player and timeline -->
+        <div
+          id="playerResizer"
+          class="panel-resizer panel-resizer-h"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize preview height"
+          title="Drag to resize preview height (double-click to reset)"
+        ></div>
+
         <!-- Thumbnail Timeline Slider Card -->
         <div class="timeline-card">
           <div class="timeline-header">
@@ -249,12 +259,32 @@
             </div>
           </div>
 
+          <!-- Horizontal resizer for timeline height -->
+          <div
+            id="timelineResizer"
+            class="panel-resizer panel-resizer-h panel-resizer-compact"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize timeline height"
+            title="Drag to resize timeline height (double-click to reset)"
+          ></div>
+
           <div class="timeline-footer">
             <span>Click or drag timeline to scrub · Drag <span class="marker-dot"></span> markers to fine-tune · Press <kbd>Space</kbd> to play/pause, <kbd>S</kbd> to splice</span>
             <span id="spliceCountLabel">0 splices · 0 segments</span>
           </div>
         </div>
       </section>
+
+      <!-- Vertical resizer between main stage and sidebar -->
+      <div
+        id="sidebarResizer"
+        class="panel-resizer panel-resizer-v"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar width"
+        title="Drag to resize sidebar width (double-click to reset)"
+      ></div>
 
       <!-- Right Sidebar: Naming Convention, Track List & Segments -->
       <aside class="sidebar-column">
@@ -361,6 +391,15 @@
               Load a video and click <strong>Splice Here</strong> on the timeline to divide it into segments.
             </div>
           </div>
+          <!-- Horizontal resizer for segments list height -->
+          <div
+            id="segmentsResizer"
+            class="panel-resizer panel-resizer-h panel-resizer-compact"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize segments list height"
+            title="Drag to resize segments list height (double-click to reset)"
+          ></div>
           <div class="export-footer">
             <div class="export-options">
               <label class="checkbox-label" title="Stream copy preserves the exact original video/audio codecs and container format at maximum speed">
