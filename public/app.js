@@ -23,6 +23,12 @@
     audioCtx: null,
     analyser: null,
     spectrumRaf: null,
+    mode: 'local',
+    authRequired: false,
+    authenticated: true,
+    sessionTtlHours: 6,
+    maxUploadBytes: 0,
+    activeUpload: null,
   };
 
   const SEGMENT_COLORS = [
@@ -37,6 +43,18 @@
   // DOM refs
   const el = {
     ffmpegBadge: document.getElementById('ffmpegBadge'),
+    localSourceGroup: document.getElementById('localSourceGroup'),
+    localOutputGroup: document.getElementById('localOutputGroup'),
+    cloudUploadGroup: document.getElementById('cloudUploadGroup'),
+    cloudFileInput: document.getElementById('cloudFileInput'),
+    cloudUploadBtn: document.getElementById('cloudUploadBtn'),
+    cloudFileLabel: document.getElementById('cloudFileLabel'),
+    signOutBtn: document.getElementById('signOutBtn'),
+    uploadProgressBar: document.getElementById('uploadProgressBar'),
+    uploadProgressLabel: document.getElementById('uploadProgressLabel'),
+    uploadProgressMeta: document.getElementById('uploadProgressMeta'),
+    uploadProgressFill: document.getElementById('uploadProgressFill'),
+    cancelUploadBtn: document.getElementById('cancelUploadBtn'),
     sourcePathInput: document.getElementById('sourcePathInput'),
     browseSourceBtn: document.getElementById('browseSourceBtn'),
     loadSourceBtn: document.getElementById('loadSourceBtn'),
@@ -117,6 +135,7 @@
     segmentCountBadge: document.getElementById('segmentCountBadge'),
     segmentsList: document.getElementById('segmentsList'),
     accurateCutCheckbox: document.getElementById('accurateCutCheckbox'),
+    overwriteOptionLabel: document.getElementById('overwriteOptionLabel'),
     overwriteCheckbox: document.getElementById('overwriteCheckbox'),
     exportProgressBox: document.getElementById('exportProgressBox'),
     exportProgressLabel: document.getElementById('exportProgressLabel'),
@@ -124,8 +143,14 @@
     exportProgressFill: document.getElementById('exportProgressFill'),
     splitVideoBtn: document.getElementById('splitVideoBtn'),
     cancelSplitBtn: document.getElementById('cancelSplitBtn'),
+    downloadAllZipBtn: document.getElementById('downloadAllZipBtn'),
     confirmClearDialog: document.getElementById('confirmClearDialog'),
     confirmClearMessage: document.getElementById('confirmClearMessage'),
+    authDialog: document.getElementById('authDialog'),
+    authForm: document.getElementById('authForm'),
+    authPassphraseInput: document.getElementById('authPassphraseInput'),
+    authErrorText: document.getElementById('authErrorText'),
+    authSubmitBtn: document.getElementById('authSubmitBtn'),
   };
 
   // --- Utilities ---
@@ -170,10 +195,182 @@
       ...options,
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && data.authRequired) {
+      state.authenticated = false;
+      openAuthDialog();
+      throw new Error(data.error || 'Passphrase required.');
+    }
     if (!res.ok) {
       throw new Error(data.error || `Request failed (${res.status})`);
     }
     return data;
+  }
+
+  function isCloudMode() {
+    return state.mode === 'cloud';
+  }
+
+  function openAuthDialog(errorMsg = '') {
+    if (!el.authDialog) return;
+    if (errorMsg) {
+      el.authErrorText.textContent = errorMsg;
+      el.authErrorText.classList.remove('hidden');
+    } else {
+      el.authErrorText.classList.add('hidden');
+    }
+    if (!el.authDialog.open) {
+      el.authDialog.showModal();
+    }
+    setTimeout(() => el.authPassphraseInput && el.authPassphraseInput.focus(), 20);
+  }
+
+  function sendXhrChunk({ method, url, blob, headers = {}, onProgress }) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      if (state.activeUpload) state.activeUpload.xhr = xhr;
+      xhr.open(method, url, true);
+      for (const [k, v] of Object.entries(headers)) {
+        xhr.setRequestHeader(k, v);
+      }
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) onProgress(ev.loaded);
+      };
+      xhr.onload = () => {
+        // GCS resumable chunk returns 308 Resume Incomplete or 200/201 on final chunk
+        if (xhr.status === 308 || (xhr.status >= 200 && xhr.status < 300)) {
+          resolve({ status: xhr.status, responseText: xhr.responseText });
+        } else {
+          let msg = `Upload failed (HTTP ${xhr.status})`;
+          try {
+            const parsed = JSON.parse(xhr.responseText);
+            if (parsed && parsed.error) msg = parsed.error;
+          } catch (_) {}
+          reject(new Error(msg));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error during upload.'));
+      xhr.onabort = () => reject(new Error('Upload cancelled.'));
+      xhr.send(blob);
+    });
+  }
+
+  async function uploadCloudFile(file) {
+    if (!file) return;
+    if (state.activeUpload) {
+      showBanner('An upload is already in progress.', 'info');
+      return;
+    }
+    if (state.maxUploadBytes && file.size > state.maxUploadBytes) {
+      showBanner(`File is too large (${formatBytes(file.size)}). Max allowed is ${formatBytes(state.maxUploadBytes)}.`, 'error');
+      return;
+    }
+
+    hideBanner();
+    el.cloudUploadBtn.disabled = true;
+    el.uploadProgressBar.classList.remove('hidden');
+    el.uploadProgressLabel.textContent = `Uploading "${file.name}"…`;
+    el.uploadProgressMeta.textContent = `0% · 0 B / ${formatBytes(file.size)}`;
+    el.uploadProgressFill.style.width = '0%';
+
+    const startedAt = Date.now();
+    const uploadCtx = { uploadId: null, cancelled: false, xhr: null };
+    state.activeUpload = uploadCtx;
+
+    const updateProgress = (loadedBytes) => {
+      const clamped = Math.min(file.size, Math.max(0, loadedBytes));
+      const pct = file.size > 0 ? Math.round((clamped / file.size) * 100) : 100;
+      const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
+      const speed = clamped / elapsedSec;
+      el.uploadProgressFill.style.width = `${pct}%`;
+      el.uploadProgressMeta.textContent = `${pct}% · ${formatBytes(clamped)} / ${formatBytes(file.size)} (${formatBytes(speed)}/s)`;
+    };
+
+    try {
+      const initRes = await api('/api/cloud/upload/init', {
+        method: 'POST',
+        body: JSON.stringify({
+          filename: file.name,
+          size: file.size,
+          contentType: file.type || 'application/octet-stream',
+        }),
+      });
+      uploadCtx.uploadId = initRes.uploadId;
+      const chunkSize = initRes.chunkSize || 8 * 1024 * 1024;
+      let offset = 0;
+
+      if (initRes.strategy === 'gcs' && initRes.uploadUrl) {
+        if (file.size <= chunkSize) {
+          await sendXhrChunk({
+            method: 'PUT',
+            url: initRes.uploadUrl,
+            blob: file,
+            headers: { 'Content-Type': file.type || 'application/octet-stream' },
+            onProgress: (loaded) => updateProgress(loaded),
+          });
+        } else {
+          while (offset < file.size) {
+            if (uploadCtx.cancelled) throw new Error('Upload cancelled.');
+            const end = Math.min(file.size, offset + chunkSize);
+            const slice = file.slice(offset, end);
+            await sendXhrChunk({
+              method: 'PUT',
+              url: initRes.uploadUrl,
+              blob: slice,
+              headers: {
+                'Content-Range': `bytes ${offset}-${end - 1}/${file.size}`,
+              },
+              onProgress: (loaded) => updateProgress(offset + loaded),
+            });
+            offset = end;
+            updateProgress(offset);
+          }
+        }
+      } else {
+        while (offset < file.size) {
+          if (uploadCtx.cancelled) throw new Error('Upload cancelled.');
+          const end = Math.min(file.size, offset + chunkSize);
+          const slice = file.slice(offset, end);
+          await sendXhrChunk({
+            method: 'POST',
+            url: `/api/cloud/upload/chunk?uploadId=${encodeURIComponent(initRes.uploadId)}&offset=${offset}`,
+            blob: slice,
+            headers: { 'Content-Type': 'application/octet-stream' },
+            onProgress: (loaded) => updateProgress(offset + loaded),
+          });
+          offset = end;
+          updateProgress(offset);
+        }
+      }
+
+      if (uploadCtx.cancelled) throw new Error('Upload cancelled.');
+      el.uploadProgressLabel.textContent = `Finalizing "${file.name}"…`;
+      const completeRes = await api('/api/cloud/upload/complete', {
+        method: 'POST',
+        body: JSON.stringify({ uploadId: initRes.uploadId }),
+      });
+
+      el.uploadProgressBar.classList.add('hidden');
+      el.cloudFileLabel.textContent = `${completeRes.filename} (${formatBytes(completeRes.size)})`;
+      state.activeUpload = null;
+      await loadSourceVideo(completeRes.path);
+    } catch (err) {
+      el.uploadProgressBar.classList.add('hidden');
+      if (uploadCtx.uploadId) {
+        api('/api/cloud/upload/cancel', {
+          method: 'POST',
+          body: JSON.stringify({ uploadId: uploadCtx.uploadId }),
+        }).catch(() => {});
+      }
+      if (uploadCtx.cancelled) {
+        showBanner('Upload cancelled.', 'info');
+      } else {
+        showBanner(`Upload failed: ${err.message}`, 'error');
+      }
+    } finally {
+      state.activeUpload = null;
+      el.cloudUploadBtn.disabled = false;
+      el.cloudFileInput.value = '';
+    }
   }
 
   // --- Track list parsing ---
@@ -863,10 +1060,15 @@
 
         if (jobSegs && jobSegs[seg.exportIndex]) {
           const js = jobSegs[seg.exportIndex];
+          const statusRow = document.createElement('div');
+          statusRow.className = 'segment-status-row';
+
           const statusEl = document.createElement('div');
           statusEl.className = `segment-status ${js.status}`;
           if (js.status === 'done') {
-            statusEl.textContent = `Saved (${formatBytes(js.size)})`;
+            statusEl.textContent = isCloudMode()
+              ? `Ready (${formatBytes(js.size)})`
+              : `Saved (${formatBytes(js.size)})`;
           } else if (js.status === 'running') {
             statusEl.textContent = `Splitting… ${Math.round(js.progress * 100)}%`;
           } else if (js.status === 'error') {
@@ -874,7 +1076,18 @@
           } else if (js.status === 'cancelled') {
             statusEl.textContent = 'Cancelled';
           }
-          if (statusEl.textContent) item.appendChild(statusEl);
+          if (statusEl.textContent) {
+            statusRow.appendChild(statusEl);
+            if (isCloudMode() && js.status === 'done' && js.downloadUrl) {
+              const dlLink = document.createElement('a');
+              dlLink.className = 'btn btn-secondary btn-sm segment-download-link';
+              dlLink.href = js.downloadUrl;
+              dlLink.download = js.filename || seg.filename;
+              dlLink.textContent = 'Download';
+              statusRow.appendChild(dlLink);
+            }
+            item.appendChild(statusRow);
+          }
         }
       }
 
@@ -1015,11 +1228,14 @@
       state.splitJob = null;
       state.useFallbackFrames = false;
       el.exportProgressBox.classList.add('hidden');
+      if (el.downloadAllZipBtn) el.downloadAllZipBtn.classList.add('hidden');
 
       const audioOnly = info.mediaType === 'audio';
-      el.sourcePathInput.value = info.path;
-      if (info.defaultOutputDir && (!state.outputDirManuallySet || !el.outputDirInput.value.trim())) {
-        el.outputDirInput.value = info.defaultOutputDir;
+      if (!isCloudMode()) {
+        el.sourcePathInput.value = info.path;
+        if (info.defaultOutputDir && (!state.outputDirManuallySet || !el.outputDirInput.value.trim())) {
+          el.outputDirInput.value = info.defaultOutputDir;
+        }
       }
       el.emptyState.classList.add('hidden');
       el.fallbackFrame.classList.add('hidden');
@@ -1431,6 +1647,7 @@
 
     el.splitVideoBtn.disabled = true;
     el.cancelSplitBtn.classList.remove('hidden');
+    if (el.downloadAllZipBtn) el.downloadAllZipBtn.classList.add('hidden');
     el.exportProgressBox.classList.remove('hidden');
     el.exportProgressLabel.textContent = `Starting split (0 / ${segments.length})…`;
     el.exportProgressPct.textContent = '0%';
@@ -1475,13 +1692,26 @@
             el.splitVideoBtn.disabled = false;
 
             if (updated.status === 'done') {
-              el.exportProgressLabel.textContent = `Done! ${updated.completedCount} files saved to ${updated.outputDir}`;
-              showBanner(`Successfully created ${updated.completedCount} video files in ${updated.outputDir}`, 'success');
+              if (isCloudMode()) {
+                el.exportProgressLabel.textContent = `Done! ${updated.completedCount} clips ready to download.`;
+                showBanner(`Successfully split ${updated.completedCount} clips. Download individually or as a ZIP.`, 'success');
+                if (updated.zipUrl && el.downloadAllZipBtn) {
+                  el.downloadAllZipBtn.href = updated.zipUrl;
+                  el.downloadAllZipBtn.classList.remove('hidden');
+                }
+              } else {
+                el.exportProgressLabel.textContent = `Done! ${updated.completedCount} files saved to ${updated.outputDir}`;
+                showBanner(`Successfully created ${updated.completedCount} video files in ${updated.outputDir}`, 'success');
+              }
             } else if (updated.status === 'cancelled') {
               el.exportProgressLabel.textContent = 'Split cancelled.';
               showBanner('Split job was cancelled.', 'info');
             } else {
               el.exportProgressLabel.textContent = 'Finished with some errors.';
+              if (isCloudMode() && updated.zipUrl && el.downloadAllZipBtn) {
+                el.downloadAllZipBtn.href = updated.zipUrl;
+                el.downloadAllZipBtn.classList.remove('hidden');
+              }
               showBanner('Split finished with errors. Check the segments list for details.', 'error');
             }
           }
@@ -1633,9 +1863,9 @@
       throw new Error('Settings file must contain a JSON object.');
     }
 
-    // 1. Load source video first if provided and different from currently loaded video
+    // 1. Load source video first if provided and different from currently loaded video (local mode only)
     let sourceWarning = null;
-    if (typeof data.sourcePath === 'string' && data.sourcePath.trim()) {
+    if (!isCloudMode() && typeof data.sourcePath === 'string' && data.sourcePath.trim()) {
       const targetPath = data.sourcePath.trim();
       if (!state.video || state.video.path !== targetPath) {
         const loaded = await loadSourceVideo(targetPath);
@@ -1771,6 +2001,10 @@
 
   // --- Event Wiring ---
   async function browseSourceFile() {
+    if (isCloudMode()) {
+      el.cloudFileInput.click();
+      return;
+    }
     try {
       el.browseSourceBtn.disabled = true;
       const res = await api('/api/pick-file', { method: 'POST', body: '{}' });
@@ -1783,6 +2017,82 @@
     } finally {
       el.browseSourceBtn.disabled = false;
     }
+  }
+
+  if (el.cloudUploadBtn) {
+    el.cloudUploadBtn.addEventListener('click', () => el.cloudFileInput.click());
+  }
+  if (el.cloudFileInput) {
+    el.cloudFileInput.addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (file) uploadCloudFile(file);
+    });
+  }
+  if (el.cancelUploadBtn) {
+    el.cancelUploadBtn.addEventListener('click', () => {
+      if (state.activeUpload) {
+        state.activeUpload.cancelled = true;
+        if (state.activeUpload.xhr) state.activeUpload.xhr.abort();
+      }
+    });
+  }
+
+  // Drag & drop upload in Cloud Mode
+  el.videoContainer.addEventListener('dragover', (e) => {
+    if (!isCloudMode()) return;
+    e.preventDefault();
+    el.videoContainer.classList.add('drop-active');
+  });
+  el.videoContainer.addEventListener('dragleave', () => {
+    el.videoContainer.classList.remove('drop-active');
+  });
+  el.videoContainer.addEventListener('drop', (e) => {
+    el.videoContainer.classList.remove('drop-active');
+    if (!isCloudMode()) return;
+    e.preventDefault();
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) uploadCloudFile(file);
+  });
+
+  // Passphrase auth dialog wiring
+  if (el.authDialog) {
+    el.authDialog.addEventListener('cancel', (e) => {
+      if (state.authRequired && !state.authenticated) e.preventDefault();
+    });
+  }
+  if (el.authForm) {
+    el.authForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const passphrase = el.authPassphraseInput.value;
+      el.authSubmitBtn.disabled = true;
+      el.authErrorText.classList.add('hidden');
+      try {
+        await api('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ passphrase }),
+        });
+        state.authenticated = true;
+        el.authPassphraseInput.value = '';
+        el.authDialog.close();
+        if (el.signOutBtn) el.signOutBtn.classList.remove('hidden');
+      } catch (err) {
+        el.authErrorText.textContent = err.message || 'Incorrect passphrase.';
+        el.authErrorText.classList.remove('hidden');
+        el.authPassphraseInput.select();
+      } finally {
+        el.authSubmitBtn.disabled = false;
+      }
+    });
+  }
+  if (el.signOutBtn) {
+    el.signOutBtn.addEventListener('click', async () => {
+      try {
+        await api('/api/auth/logout', { method: 'POST', body: '{}' });
+      } catch (_) {}
+      state.authenticated = false;
+      el.signOutBtn.classList.add('hidden');
+      openAuthDialog();
+    });
   }
 
   async function browseOutputFolder() {
@@ -2180,15 +2490,40 @@
     initPanelResizers();
     try {
       const cfg = await api('/api/config');
+      state.mode = cfg.mode === 'cloud' ? 'cloud' : 'local';
+      state.authRequired = Boolean(cfg.authRequired);
+      state.authenticated = cfg.authenticated !== false;
+      state.sessionTtlHours = cfg.sessionTtlHours || 6;
+      state.maxUploadBytes = cfg.maxUploadBytes || 0;
+
+      if (isCloudMode()) {
+        el.localSourceGroup.classList.add('hidden');
+        el.localOutputGroup.classList.add('hidden');
+        el.cloudUploadGroup.classList.remove('hidden');
+        if (el.overwriteOptionLabel) el.overwriteOptionLabel.classList.add('hidden');
+        el.emptyBrowseBtn.textContent = 'Upload Video or Audio';
+      }
+
+      if (state.authRequired && state.authenticated && el.signOutBtn) {
+        el.signOutBtn.classList.remove('hidden');
+      }
+
       if (cfg.ffmpeg && cfg.ffmpeg.available) {
-        el.ffmpegBadge.textContent = 'FFmpeg ready · Lossless format-preserving split';
+        el.ffmpegBadge.textContent = isCloudMode()
+          ? `Cloud mode · Lossless split · Auto-deletes after ${state.sessionTtlHours}h`
+          : 'FFmpeg ready · Lossless format-preserving split';
       } else {
         el.ffmpegBadge.textContent = 'FFmpeg not found!';
         showBanner('FFmpeg was not detected. Please install FFmpeg (e.g. brew install ffmpeg).', 'error');
       }
+
       updateFilenamePreview();
+
+      if (state.authRequired && !state.authenticated) {
+        openAuthDialog();
+      }
     } catch (err) {
-      showBanner(`Could not connect to local server: ${err.message}`, 'error');
+      showBanner(`Could not connect to server: ${err.message}`, 'error');
     }
   }
 

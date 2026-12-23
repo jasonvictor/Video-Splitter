@@ -27,7 +27,7 @@
       </div>
 
       <div class="io-controls">
-        <div class="io-group">
+        <div class="io-group" id="localSourceGroup">
           <label for="sourcePathInput">Source Media</label>
           <div class="input-row">
             <input
@@ -42,7 +42,7 @@
           </div>
         </div>
 
-        <div class="io-group">
+        <div class="io-group" id="localOutputGroup">
           <label for="outputDirInput">Output Folder</label>
           <div class="input-row">
             <input
@@ -57,11 +57,26 @@
           </div>
         </div>
 
+        <div class="io-group hidden" id="cloudUploadGroup">
+          <label for="cloudUploadBtn">Source Media (Cloud)</label>
+          <div class="input-row">
+            <input
+              id="cloudFileInput"
+              type="file"
+              accept="video/*,audio/*,.mkv,.avi,.ts,.m2ts,.flv,.wmv,.flac,.m4a,.opus,.ogg,.wav,.mp3,.aac,.aiff"
+              class="hidden"
+            />
+            <button id="cloudUploadBtn" class="btn btn-primary" type="button">Upload Video / Audio…</button>
+            <span id="cloudFileLabel" class="cloud-file-label">No file uploaded yet · or drag &amp; drop below</span>
+          </div>
+        </div>
+
         <div class="io-group io-group-compact">
           <label>Settings JSON</label>
           <div class="input-row">
             <button id="importSettingsBtn" class="btn btn-secondary" type="button" title="Load a saved settings JSON file">Import…</button>
             <button id="exportSettingsBtn" class="btn btn-secondary" type="button" title="Save all current settings, track list, and splices as JSON">Export</button>
+            <button id="signOutBtn" class="btn btn-ghost hidden" type="button" title="Lock session and sign out">Lock</button>
             <input id="importSettingsFileInput" type="file" accept=".json,application/json" class="hidden" />
           </div>
         </div>
@@ -70,6 +85,20 @@
 
     <!-- Notification Banner -->
     <div id="statusBanner" class="status-banner hidden" role="status" aria-live="polite"></div>
+
+    <!-- Cloud Upload Progress Bar -->
+    <div id="uploadProgressBar" class="upload-progress-bar hidden" role="status" aria-live="polite">
+      <div class="upload-progress-top">
+        <span id="uploadProgressLabel">Uploading…</span>
+        <div class="upload-progress-right">
+          <span id="uploadProgressMeta" class="muted-text">0%</span>
+          <button id="cancelUploadBtn" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+        </div>
+      </div>
+      <div class="progress-bar-track">
+        <div id="uploadProgressFill" class="progress-bar-fill" style="width: 0%"></div>
+      </div>
+    </div>
 
     <!-- Main Workspace -->
     <main class="workspace">
@@ -406,7 +435,7 @@
                 <input id="accurateCutCheckbox" type="checkbox" />
                 <span>Frame-accurate re-encode (slower)</span>
               </label>
-              <label class="checkbox-label">
+              <label id="overwriteOptionLabel" class="checkbox-label">
                 <input id="overwriteCheckbox" type="checkbox" />
                 <span>Overwrite existing files</span>
               </label>
@@ -430,6 +459,9 @@
               <button id="cancelSplitBtn" class="btn btn-danger btn-lg hidden" type="button">
                 Cancel
               </button>
+              <a id="downloadAllZipBtn" class="btn btn-success btn-lg hidden" href="#" download>
+                Download All (.zip)
+              </a>
             </div>
           </div>
         </section>
@@ -444,6 +476,24 @@
       <div class="dialog-actions">
         <button class="btn btn-secondary" value="cancel" type="submit">Cancel</button>
         <button class="btn btn-danger" value="confirm" type="submit">Clear Splices</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="authDialog" class="confirm-dialog" aria-labelledby="authDialogTitle">
+    <form id="authForm" class="dialog-body">
+      <h3 id="authDialogTitle">Passphrase Required</h3>
+      <p>Enter the shared passphrase to access Video Splitter.</p>
+      <input
+        id="authPassphraseInput"
+        type="password"
+        placeholder="Enter passphrase…"
+        autocomplete="current-password"
+        required
+      />
+      <p id="authErrorText" class="auth-error hidden" role="alert"></p>
+      <div class="dialog-actions">
+        <button id="authSubmitBtn" class="btn btn-primary" type="submit">Unlock</button>
       </div>
     </form>
   </dialog>

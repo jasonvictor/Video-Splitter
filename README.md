@@ -1,6 +1,6 @@
 # Video Splitter
 
-A zero-dependency local web application for splitting large video and audio files (any length, including 3+ hour recordings) into sequentially numbered, named clips while preserving the original format.
+A zero-dependency web application for splitting large video and audio files (any length, including 3+ hour recordings) into sequentially numbered, named clips while preserving the original format. Runs locally on your desktop (default) or hosted on **Google Cloud Run** to share a link with friends.
 
 ## Features
 
@@ -23,13 +23,18 @@ A zero-dependency local web application for splitting large video and audio file
   - **Export / Import Settings JSON**: Save your entire session (source file, output folder, naming convention, track list, inline overrides, splice points, ignore/export options, and timeline zoom/shift) as a `.json` file and reload it anytime.
   - **Export or copy timecodes & track list** in `HH:MM:SS Track Name` format (compatible with YouTube chapters and re-importing back into Video Splitter).
 - **Preserves original format**: Uses `ffmpeg -c copy` (lossless stream copy) by default to split in seconds while keeping the exact original codecs and container extension. Optional frame-accurate re-encode mode is also available, and existing files are protected from accidental overwrite by default.
+- **Google Cloud Run mode (optional)**: Automatically activates on Cloud Run (or with `CLOUD_MODE=1`) while keeping local desktop mode completely intact:
+  - **Multi-GB web uploads**: Drag-and-drop or browse to upload with live progress, speed, and cancel support—uses direct-to-Google Cloud Storage resumable uploads when `GCS_BUCKET` is configured, or 8 MB chunked uploads automatically as a fallback.
+  - **One-click downloads**: Download individual split clips or click **Download All (.zip)** for a fast, zero-recompression streaming ZIP archive.
+  - **Shared passphrase protection**: Optional `ACCESS_PASSPHRASE` gates the app behind a login dialog with signed `HttpOnly` session cookies and rate limiting.
+  - **Session isolation & auto-cleanup**: Restricts cloud file access strictly to uploaded session directories and automatically deletes expired sessions/caches after `SESSION_TTL_HOURS` (default `6` hours) plus a 1-day GCS bucket lifecycle rule.
 
 ## Requirements
 
-- **Node.js** (v18+)
-- **FFmpeg & FFprobe** (e.g. `brew install ffmpeg`)
+- **Local desktop**: **Node.js** (v18+) and **FFmpeg & FFprobe** (e.g. `brew install ffmpeg`)
+- **Google Cloud Run**: [Google Cloud CLI (`gcloud`)](https://cloud.google.com/sdk/docs/install) and a Google Cloud project with billing enabled
 
-## How to Run
+## How to Run Locally (Desktop Mode)
 
 ### Option 1: Double-click launcher (macOS Finder)
 Double-click `Start Video Splitter.command`. It starts the local server and automatically opens `http://127.0.0.1:3847` in your browser.
@@ -39,6 +44,52 @@ Double-click `Start Video Splitter.command`. It starts the local server and auto
 npm start
 ```
 Then open [http://127.0.0.1:3847](http://127.0.0.1:3847).
+
+To preview **Cloud Mode** locally (with upload/download UI and passphrase gate):
+```bash
+CLOUD_MODE=1 ACCESS_PASSPHRASE=my-secret npm start
+```
+Then open [http://127.0.0.1:8080](http://127.0.0.1:8080).
+
+## How to Host on Google Cloud Run
+
+Run the included deployment script to enable the required APIs, create a Cloud Storage bucket (with CORS for direct multi-GB uploads and a 1-day auto-delete lifecycle policy), and deploy the container via Cloud Build (no local Docker needed):
+
+```bash
+gcloud auth login
+./deploy-cloudrun.sh
+```
+
+The script prompts for your Google Cloud Project ID and a shared passphrase for your friends, then prints the live `https://...run.app` link. You can also pass overrides via environment variables:
+
+```bash
+PROJECT_ID=my-gcp-project REGION=us-central1 ACCESS_PASSPHRASE=my-friends-pass ./deploy-cloudrun.sh
+```
+
+### Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CLOUD_MODE` | Auto (`1` on Cloud Run, `0` locally) | Set to `1` to enable web upload/download mode and session isolation |
+| `PORT` | `3847` (local) / `8080` (cloud) | HTTP port |
+| `HOST` | `127.0.0.1` (local) / `0.0.0.0` (cloud) | Bind address |
+| `ACCESS_PASSPHRASE` | *(unset)* | Shared passphrase required to unlock the app when set |
+| `SESSION_SECRET` | Derived from passphrase | Optional secret for signing session cookies |
+| `GCS_BUCKET` | *(unset)* | Cloud Storage bucket name for direct resumable uploads |
+| `CLOUD_WORK_DIR` | `/tmp/video-splitter` (cloud) | Working directory for uploaded media & split clips (mounted to `/mnt/gcs` on Cloud Run) |
+| `SESSION_TTL_HOURS` | `6` | Hours before temporary cloud uploads, caches, and outputs are auto-deleted |
+| `MAX_UPLOAD_MB` | `15360` (15 GB) | Maximum allowed upload file size in MB |
+
+### Budget Kill Switch (`cloud-kill-switch/`)
+To cap Google Cloud costs automatically, `cloud-kill-switch/` contains a Gen 2 Cloud Function (`stopBilling`) triggered by a Google Cloud Billing Budget Pub/Sub topic. When actual monthly spend reaches the budget threshold, it automatically:
+1. Revokes public access on the Cloud Run service (`video-splitter`).
+2. Unlinks billing from the project to stop all billable resources.
+
+If the kill switch ever triggers and you want to turn the app back on later:
+```bash
+gcloud billing projects link <PROJECT_ID> --billing-account=<BILLING_ACCOUNT_ID>
+gcloud run services add-iam-policy-binding video-splitter --project=<PROJECT_ID> --region=us-central1 --member=allUsers --role=roles/run.invoker
+```
 
 ## Keyboard Shortcuts
 

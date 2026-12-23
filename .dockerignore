@@ -1,0 +1,11 @@
+.git
+.gitignore
+.DS_Store
+.cache
+.cloud-work
+cloud-kill-switch
+output
+Start Video Splitter.command
+deploy-cloudrun.sh
+README.md
+LICENSE

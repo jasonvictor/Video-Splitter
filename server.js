@@ -1,18 +1,48 @@
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 
-const PORT = parseInt(process.env.PORT || '3847', 10);
-const HOST = '127.0.0.1';
+const CLOUD_MODE =
+  process.env.CLOUD_MODE === '1' ||
+  process.env.CLOUD_MODE === 'true' ||
+  Boolean(process.env.K_SERVICE);
+const PORT = parseInt(process.env.PORT || (CLOUD_MODE ? '8080' : '3847'), 10);
+const HOST = process.env.HOST || (CLOUD_MODE ? '0.0.0.0' : '127.0.0.1');
+const ACCESS_PASSPHRASE = (process.env.ACCESS_PASSPHRASE || '').trim();
+const AUTH_REQUIRED = Boolean(ACCESS_PASSPHRASE);
+const SESSION_SECRET =
+  process.env.SESSION_SECRET ||
+  crypto.createHash('sha256').update(`video-splitter:${ACCESS_PASSPHRASE || 'local'}`).digest('hex');
+const GCS_BUCKET = (process.env.GCS_BUCKET || '').trim();
+const GCS_DIRECT_UPLOAD = Boolean(GCS_BUCKET) && process.env.GCS_DIRECT_UPLOAD !== '0';
+const SESSION_TTL_HOURS = Math.max(0.5, parseFloat(process.env.SESSION_TTL_HOURS || '6') || 6);
+const MAX_UPLOAD_MB = Math.max(100, parseInt(process.env.MAX_UPLOAD_MB || '15360', 10) || 15360);
+const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
+const AUTH_COOKIE_NAME = 'vs_auth';
+const AUTH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 const ROOT_DIR = __dirname;
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
+const CLOUD_WORK_DIR = path.resolve(
+  process.env.CLOUD_WORK_DIR || (CLOUD_MODE ? '/tmp/video-splitter' : path.join(ROOT_DIR, '.cloud-work'))
+);
+const SESSIONS_DIR = path.join(CLOUD_WORK_DIR, 'sessions');
 const DEFAULT_OUTPUT_DIR = path.join(ROOT_DIR, 'output');
-const CACHE_DIR = path.join(ROOT_DIR, '.cache', 'thumbs');
-const WAVEFORM_CACHE_DIR = path.join(ROOT_DIR, '.cache', 'waveforms');
+const CACHE_DIR = CLOUD_MODE
+  ? path.join(CLOUD_WORK_DIR, 'cache', 'thumbs')
+  : path.join(ROOT_DIR, '.cache', 'thumbs');
+const WAVEFORM_CACHE_DIR = CLOUD_MODE
+  ? path.join(CLOUD_WORK_DIR, 'cache', 'waveforms')
+  : path.join(ROOT_DIR, '.cache', 'waveforms');
 
-fs.mkdirSync(DEFAULT_OUTPUT_DIR, { recursive: true });
+if (CLOUD_MODE) {
+  fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+} else {
+  fs.mkdirSync(DEFAULT_OUTPUT_DIR, { recursive: true });
+}
 fs.mkdirSync(CACHE_DIR, { recursive: true });
 fs.mkdirSync(WAVEFORM_CACHE_DIR, { recursive: true });
 
@@ -34,10 +64,373 @@ function findBinary(name) {
 const FFMPEG_BIN = findBinary('ffmpeg');
 const FFPROBE_BIN = findBinary('ffprobe');
 
-// Track active background jobs
+// Track active background jobs & cloud uploads
 const thumbJobs = new Map();
 const waveformJobs = new Map();
 const splitJobs = new Map();
+const cloudUploads = new Map();
+const loginAttempts = new Map(); // ip -> { count, resetAt }
+
+// --- Cloud Auth, Session Isolation, GCS Upload & Streaming ZIP Helpers ---
+function parseCookies(req) {
+  const header = req.headers.cookie || '';
+  const out = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function timingSafeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a));
+  const bufB = Buffer.from(String(b));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function createAuthToken() {
+  const ts = String(Date.now());
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(ts).digest('hex');
+  return `${ts}.${sig}`;
+}
+
+function verifyAuthToken(token) {
+  if (!token || typeof token !== 'string') return false;
+  const dot = token.indexOf('.');
+  if (dot === -1) return false;
+  const tsStr = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const ts = parseInt(tsStr, 10);
+  if (!Number.isFinite(ts) || Date.now() - ts > AUTH_TTL_MS) return false;
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(tsStr).digest('hex');
+  return timingSafeEqualStr(sig, expected);
+}
+
+function isRequestAuthenticated(req) {
+  if (!AUTH_REQUIRED) return true;
+  const cookies = parseCookies(req);
+  return verifyAuthToken(cookies[AUTH_COOKIE_NAME]);
+}
+
+function isHttpsRequest(req) {
+  return (
+    req.headers['x-forwarded-proto'] === 'https' ||
+    Boolean(req.socket && req.socket.encrypted)
+  );
+}
+
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+  return (req.socket && req.socket.remoteAddress) || 'unknown';
+}
+
+function checkLoginRateLimit(ip) {
+  const now = Date.now();
+  const rec = loginAttempts.get(ip);
+  if (!rec || now > rec.resetAt) return { allowed: true };
+  if (rec.count >= 10) {
+    const waitSec = Math.ceil((rec.resetAt - now) / 1000);
+    return { allowed: false, waitSec };
+  }
+  return { allowed: true };
+}
+
+function recordFailedLogin(ip) {
+  const now = Date.now();
+  const rec = loginAttempts.get(ip);
+  if (!rec || now > rec.resetAt) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+  } else {
+    rec.count += 1;
+  }
+}
+
+function resolveAllowedPath(filePath) {
+  const resolved = path.resolve(String(filePath || ''));
+  if (!CLOUD_MODE) return resolved;
+  const base = SESSIONS_DIR + path.sep;
+  if (!resolved.startsWith(base)) {
+    const err = new Error('Access denied: path is outside the active upload session.');
+    err.statusCode = 403;
+    throw err;
+  }
+  return resolved;
+}
+
+function getSessionDirForPath(filePath) {
+  const resolved = resolveAllowedPath(filePath);
+  const rel = path.relative(SESSIONS_DIR, resolved);
+  const sessionId = rel.split(path.sep)[0];
+  if (!sessionId || sessionId === '..' || sessionId === '.') {
+    const err = new Error('Invalid session path.');
+    err.statusCode = 400;
+    throw err;
+  }
+  return path.join(SESSIONS_DIR, sessionId);
+}
+
+function fetchMetadataAccessToken() {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: 'metadata.google.internal',
+        path: '/computeMetadata/v1/instance/service-accounts/default/token',
+        method: 'GET',
+        headers: { 'Metadata-Flavor': 'Google' },
+        timeout: 2500,
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (chunk) => (data += chunk));
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            return reject(new Error(`Metadata token HTTP ${res.statusCode}`));
+          }
+          try {
+            const parsed = JSON.parse(data);
+            if (!parsed.access_token) return reject(new Error('Missing access_token'));
+            resolve(parsed.access_token);
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Metadata token timeout'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function initiateGcsResumableUpload({ objectName, contentType, size, origin }) {
+  const token = await fetchMetadataAccessToken();
+  return new Promise((resolve, reject) => {
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Length': '0',
+      'X-Upload-Content-Type': contentType || 'application/octet-stream',
+    };
+    if (Number.isFinite(size) && size > 0) {
+      headers['X-Upload-Content-Length'] = String(size);
+    }
+    if (origin) {
+      headers.Origin = origin;
+    }
+    const req = https.request(
+      {
+        hostname: 'storage.googleapis.com',
+        path: `/upload/storage/v1/b/${encodeURIComponent(GCS_BUCKET)}/o?uploadType=resumable&name=${encodeURIComponent(objectName)}`,
+        method: 'POST',
+        headers,
+        timeout: 10000,
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => (body += chunk));
+        res.on('end', () => {
+          if (res.statusCode === 200 && res.headers.location) {
+            resolve(res.headers.location);
+          } else {
+            reject(new Error(`GCS resumable init failed (${res.statusCode}): ${body.slice(0, 200)}`));
+          }
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('GCS resumable init timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// CRC32 table for zero-dependency streaming store-mode ZIP
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Update(crc, buf) {
+  let c = crc ^ 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+async function streamZipArchive(res, files, zipFilename) {
+  res.writeHead(200, {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': `attachment; filename="${sanitizeFilename(zipFilename) || 'split-clips.zip'}"`,
+    'Cache-Control': 'no-store',
+  });
+
+  const centralRecords = [];
+  let offset = 0;
+
+  const writeChunk = (buf) =>
+    new Promise((resolve, reject) => {
+      if (res.destroyed) return reject(new Error('Client disconnected'));
+      if (res.write(buf)) return resolve();
+      res.once('drain', resolve);
+      res.once('error', reject);
+    });
+
+  for (const file of files) {
+    const nameBuf = Buffer.from(file.name, 'utf8');
+    const localHeaderOffset = offset;
+
+    // Local File Header (30 bytes + filename), bit 3 = data descriptor, bit 11 = UTF-8
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0); // signature
+    lfh.writeUInt16LE(20, 4); // version needed
+    lfh.writeUInt16LE(0x0008 | 0x0800, 6); // general purpose flags
+    lfh.writeUInt16LE(0, 8); // compression method: 0 (store)
+    lfh.writeUInt16LE(0, 10); // mod time
+    lfh.writeUInt16LE(0, 12); // mod date
+    lfh.writeUInt32LE(0, 14); // crc32 (in data descriptor)
+    lfh.writeUInt32LE(0, 18); // compressed size (in data descriptor)
+    lfh.writeUInt32LE(0, 22); // uncompressed size (in data descriptor)
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28); // extra length
+
+    await writeChunk(lfh);
+    await writeChunk(nameBuf);
+    offset += lfh.length + nameBuf.length;
+
+    let crc = 0;
+    let size = 0;
+    const readStream = fs.createReadStream(file.fullPath);
+    for await (const chunk of readStream) {
+      crc = crc32Update(crc, chunk);
+      size += chunk.length;
+      await writeChunk(chunk);
+    }
+    offset += size;
+
+    // Data Descriptor (16 bytes)
+    const dd = Buffer.alloc(16);
+    dd.writeUInt32LE(0x08074b50, 0);
+    dd.writeUInt32LE(crc >>> 0, 4);
+    dd.writeUInt32LE(size >>> 0, 8);
+    dd.writeUInt32LE(size >>> 0, 12);
+    await writeChunk(dd);
+    offset += dd.length;
+
+    centralRecords.push({
+      nameBuf,
+      crc: crc >>> 0,
+      size: size >>> 0,
+      localHeaderOffset: localHeaderOffset >>> 0,
+    });
+  }
+
+  const centralStart = offset;
+  let centralSize = 0;
+
+  for (const rec of centralRecords) {
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0); // signature
+    cdh.writeUInt16LE(20, 4); // version made by
+    cdh.writeUInt16LE(20, 6); // version needed
+    cdh.writeUInt16LE(0x0008 | 0x0800, 8); // flags
+    cdh.writeUInt16LE(0, 10); // compression: store
+    cdh.writeUInt16LE(0, 12); // mod time
+    cdh.writeUInt16LE(0, 14); // mod date
+    cdh.writeUInt32LE(rec.crc, 16);
+    cdh.writeUInt32LE(rec.size, 20);
+    cdh.writeUInt32LE(rec.size, 24);
+    cdh.writeUInt16LE(rec.nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30); // extra len
+    cdh.writeUInt16LE(0, 32); // comment len
+    cdh.writeUInt16LE(0, 34); // disk start
+    cdh.writeUInt16LE(0, 36); // internal attrs
+    cdh.writeUInt32LE(0, 38); // external attrs
+    cdh.writeUInt32LE(rec.localHeaderOffset, 42);
+
+    await writeChunk(cdh);
+    await writeChunk(rec.nameBuf);
+    centralSize += cdh.length + rec.nameBuf.length;
+  }
+
+  // End of Central Directory (22 bytes)
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(centralRecords.length, 8);
+  eocd.writeUInt16LE(centralRecords.length, 10);
+  eocd.writeUInt32LE(centralSize >>> 0, 12);
+  eocd.writeUInt32LE(centralStart >>> 0, 16);
+  eocd.writeUInt16LE(0, 20);
+  await writeChunk(eocd);
+  res.end();
+}
+
+// Periodic cleanup of expired cloud sessions & caches
+function cleanupExpiredCloudFiles() {
+  if (!CLOUD_MODE) return;
+  const cutoff = Date.now() - SESSION_TTL_HOURS * 3600 * 1000;
+  const activeSessionDirs = new Set();
+  for (const job of splitJobs.values()) {
+    if (job.status === 'running' && job.sourcePath) {
+      try {
+        activeSessionDirs.add(getSessionDirForPath(job.sourcePath));
+      } catch (_) {}
+    }
+  }
+  for (const up of cloudUploads.values()) {
+    if (Date.now() - up.updatedAt < 60 * 60 * 1000) {
+      activeSessionDirs.add(path.join(SESSIONS_DIR, up.sessionId));
+    }
+  }
+
+  const sweepDir = (dir, skipSet = null) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir)) {
+      const full = path.join(dir, entry);
+      if (skipSet && skipSet.has(full)) continue;
+      try {
+        const stat = fs.statSync(full);
+        if (stat.mtimeMs < cutoff) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch (_) {}
+    }
+  };
+
+  sweepDir(SESSIONS_DIR, activeSessionDirs);
+  sweepDir(CACHE_DIR);
+  sweepDir(WAVEFORM_CACHE_DIR);
+
+  // Prune old finished splitJobs from memory
+  for (const [id, job] of splitJobs.entries()) {
+    if (job.finishedAt && job.finishedAt < cutoff) {
+      splitJobs.delete(id);
+    }
+  }
+  for (const [id, up] of cloudUploads.entries()) {
+    if (up.updatedAt < cutoff) {
+      cloudUploads.delete(id);
+    }
+  }
+}
+
+if (CLOUD_MODE) {
+  setInterval(cleanupExpiredCloudFiles, 15 * 60 * 1000).unref();
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -195,7 +588,7 @@ async function pickMacFolder(defaultDir) {
 }
 
 async function probeVideo(filePath) {
-  const resolved = path.resolve(filePath);
+  const resolved = resolveAllowedPath(filePath);
   if (!fs.existsSync(resolved)) {
     throw new Error(`File not found: ${resolved}`);
   }
@@ -535,7 +928,13 @@ function handleVideoStream(req, res, filePath) {
     res.writeHead(400);
     return res.end('Missing path parameter');
   }
-  const resolved = path.resolve(filePath);
+  let resolved;
+  try {
+    resolved = resolveAllowedPath(filePath);
+  } catch (err) {
+    res.writeHead(err.statusCode || 403);
+    return res.end(err.message);
+  }
   if (!fs.existsSync(resolved)) {
     res.writeHead(404);
     return res.end('Video file not found');
@@ -592,7 +991,14 @@ function handleVideoStream(req, res, filePath) {
 
 // On-demand single frame preview (for hover scrubbing or non-browser-native codecs)
 function handleFramePreview(req, res, filePath, timeSec) {
-  if (!filePath || !fs.existsSync(path.resolve(filePath))) {
+  let resolved;
+  try {
+    resolved = filePath ? resolveAllowedPath(filePath) : '';
+  } catch (err) {
+    res.writeHead(err.statusCode || 403);
+    return res.end(err.message);
+  }
+  if (!resolved || !fs.existsSync(resolved)) {
     res.writeHead(404);
     return res.end('File not found');
   }
@@ -601,7 +1007,7 @@ function handleFramePreview(req, res, filePath, timeSec) {
     '-hide_banner',
     '-loglevel', 'error',
     '-ss', safeTime.toFixed(3),
-    '-i', path.resolve(filePath),
+    '-i', resolved,
     '-frames:v', '1',
     '-vf', 'scale=640:-2',
     '-f', 'image2pipe',
@@ -633,18 +1039,20 @@ function handleFramePreview(req, res, filePath, timeSec) {
 
 // Split job runner
 function startSplitJob({ sourcePath, outputDir, segments, mode, overwrite, mediaType }) {
-  const resolvedSource = path.resolve(sourcePath);
+  const resolvedSource = resolveAllowedPath(sourcePath);
   if (!fs.existsSync(resolvedSource)) {
     throw new Error(`Source file not found: ${resolvedSource}`);
   }
-  const resolvedOutDir = outputDir && outputDir.trim()
-    ? path.resolve(outputDir.trim())
-    : path.join(path.dirname(resolvedSource), 'output');
+  const jobId = crypto.randomBytes(8).toString('hex');
+  const resolvedOutDir = CLOUD_MODE
+    ? path.join(getSessionDirForPath(resolvedSource), 'output', jobId)
+    : outputDir && outputDir.trim()
+      ? path.resolve(outputDir.trim())
+      : path.join(path.dirname(resolvedSource), 'output');
   fs.mkdirSync(resolvedOutDir, { recursive: true });
 
   const isAudioOnly = mediaType === 'audio';
   const sourceExt = path.extname(resolvedSource) || (isAudioOnly ? '.mp3' : '.mp4');
-  const jobId = crypto.randomBytes(8).toString('hex');
 
   const preparedSegments = segments.map((seg, idx) => {
     const start = Math.max(0, Number(seg.start) || 0);
@@ -822,10 +1230,11 @@ function startSplitJob({ sourcePath, outputDir, segments, mode, overwrite, media
 }
 
 function serializeSplitJob(job) {
+  const doneCount = job.segments.filter((s) => s.status === 'done').length;
   return {
     jobId: job.jobId,
     sourcePath: job.sourcePath,
-    outputDir: job.outputDir,
+    outputDir: CLOUD_MODE ? '' : job.outputDir,
     mode: job.mode,
     status: job.status,
     currentIndex: job.currentIndex,
@@ -835,13 +1244,18 @@ function serializeSplitJob(job) {
     startedAt: job.startedAt,
     finishedAt: job.finishedAt,
     error: job.error,
+    zipUrl: CLOUD_MODE && doneCount > 0 ? `/api/cloud/download-zip/${encodeURIComponent(job.jobId)}` : null,
     segments: job.segments.map((s) => ({
       index: s.index,
       start: s.start,
       end: s.end,
       duration: s.duration,
       filename: s.filename,
-      outputPath: s.outputPath,
+      outputPath: CLOUD_MODE ? '' : s.outputPath,
+      downloadUrl:
+        CLOUD_MODE && s.status === 'done'
+          ? `/api/cloud/download/${encodeURIComponent(job.jobId)}/${s.index}`
+          : null,
       status: s.status,
       progress: s.progress,
       size: s.size,
@@ -878,17 +1292,269 @@ const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url, `http://${HOST}:${PORT}`);
     const pathname = parsedUrl.pathname;
 
+    // Health check for Cloud Run
+    if (pathname === '/healthz' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, mode: CLOUD_MODE ? 'cloud' : 'local' });
+    }
+
     // API Routes
     if (pathname === '/api/config' && req.method === 'GET') {
       const ffmpeg = await checkFfmpegVersion();
       return sendJson(res, 200, {
-        defaultOutputDir: DEFAULT_OUTPUT_DIR,
+        mode: CLOUD_MODE ? 'cloud' : 'local',
+        defaultOutputDir: CLOUD_MODE ? '' : DEFAULT_OUTPUT_DIR,
         platform: process.platform,
+        authRequired: AUTH_REQUIRED,
+        authenticated: isRequestAuthenticated(req),
+        maxUploadBytes: MAX_UPLOAD_BYTES,
+        sessionTtlHours: SESSION_TTL_HOURS,
+        gcsDirectUpload: CLOUD_MODE && GCS_DIRECT_UPLOAD,
         ffmpeg,
       });
     }
 
+    if (pathname === '/api/auth/login' && req.method === 'POST') {
+      if (!AUTH_REQUIRED) {
+        return sendJson(res, 200, { ok: true, authenticated: true });
+      }
+      const ip = getClientIp(req);
+      const rate = checkLoginRateLimit(ip);
+      if (!rate.allowed) {
+        return sendJson(res, 429, {
+          error: `Too many failed attempts. Please try again in ${rate.waitSec}s.`,
+        });
+      }
+      const body = await readJsonBody(req);
+      const candidate = String(body.passphrase || '').trim();
+      if (!candidate || !timingSafeEqualStr(candidate, ACCESS_PASSPHRASE)) {
+        recordFailedLogin(ip);
+        return sendJson(res, 401, { error: 'Incorrect passphrase.' });
+      }
+      loginAttempts.delete(ip);
+      const token = createAuthToken();
+      const secureFlag = isHttpsRequest(req) ? '; Secure' : '';
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Set-Cookie': `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(AUTH_TTL_MS / 1000)}${secureFlag}`,
+      });
+      return res.end(JSON.stringify({ ok: true, authenticated: true }));
+    }
+
+    if (pathname === '/api/auth/logout' && req.method === 'POST') {
+      const secureFlag = isHttpsRequest(req) ? '; Secure' : '';
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Set-Cookie': `${AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`,
+      });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+
+    // Enforce passphrase auth on all remaining /api/* endpoints when enabled
+    if (pathname.startsWith('/api/') && !isRequestAuthenticated(req)) {
+      return sendJson(res, 401, { error: 'Passphrase required.', authRequired: true });
+    }
+
+    // Cloud Upload & Download Routes
+    if (pathname === '/api/cloud/upload/init' && req.method === 'POST') {
+      if (!CLOUD_MODE) {
+        return sendJson(res, 400, { error: 'Upload endpoint is only active in cloud mode.' });
+      }
+      const body = await readJsonBody(req);
+      const rawName = path.basename(String(body.filename || 'media.mp4'));
+      const safeName = sanitizeFilename(rawName) || 'media.mp4';
+      const size = Number(body.size) || 0;
+      const contentType = String(body.contentType || 'application/octet-stream');
+      if (size > MAX_UPLOAD_BYTES) {
+        return sendJson(res, 413, {
+          error: `File exceeds the ${Math.round(MAX_UPLOAD_MB / 1024 * 10) / 10} GB upload limit.`,
+        });
+      }
+
+      const sessionId = crypto.randomBytes(12).toString('hex');
+      const sourceDir = path.join(SESSIONS_DIR, sessionId, 'source');
+      fs.mkdirSync(sourceDir, { recursive: true });
+      const targetPath = path.join(sourceDir, safeName);
+
+      let strategy = 'chunked';
+      let uploadUrl = null;
+
+      if (GCS_DIRECT_UPLOAD) {
+        try {
+          const objectName = `sessions/${sessionId}/source/${safeName}`;
+          uploadUrl = await initiateGcsResumableUpload({
+            objectName,
+            contentType,
+            size,
+            origin: req.headers.origin || '',
+          });
+          strategy = 'gcs';
+        } catch (err) {
+          console.warn('[GCS Direct Upload Fallback -> chunked]:', err.message);
+        }
+      }
+
+      const now = Date.now();
+      cloudUploads.set(sessionId, {
+        uploadId: sessionId,
+        sessionId,
+        targetPath,
+        filename: safeName,
+        size,
+        strategy,
+        receivedBytes: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      return sendJson(res, 200, {
+        uploadId: sessionId,
+        strategy,
+        uploadUrl,
+        filePath: targetPath,
+        chunkSize: strategy === 'gcs' ? 16 * 1024 * 1024 : 8 * 1024 * 1024,
+      });
+    }
+
+    if (pathname === '/api/cloud/upload/chunk' && req.method === 'POST') {
+      if (!CLOUD_MODE) {
+        return sendJson(res, 400, { error: 'Upload endpoint is only active in cloud mode.' });
+      }
+      const uploadId = parsedUrl.searchParams.get('uploadId') || '';
+      const offset = parseInt(parsedUrl.searchParams.get('offset') || '0', 10);
+      const record = cloudUploads.get(uploadId);
+      if (!record) {
+        return sendJson(res, 404, { error: 'Upload session not found.' });
+      }
+      if (!Number.isFinite(offset) || offset < 0) {
+        return sendJson(res, 400, { error: 'Invalid chunk offset.' });
+      }
+
+      const MAX_CHUNK_BYTES = 24 * 1024 * 1024;
+      let chunkBytes = 0;
+
+      await new Promise((resolve, reject) => {
+        const flags = offset === 0 ? 'w' : 'r+';
+        if (offset > 0 && !fs.existsSync(record.targetPath)) {
+          return reject(new Error('Upload file missing for non-zero offset'));
+        }
+        const ws = fs.createWriteStream(record.targetPath, { flags, start: offset });
+        req.on('data', (chunk) => {
+          chunkBytes += chunk.length;
+          if (chunkBytes > MAX_CHUNK_BYTES || offset + chunkBytes > MAX_UPLOAD_BYTES) {
+            req.destroy();
+            ws.destroy(new Error('Upload size limit exceeded'));
+          }
+        });
+        req.on('error', (err) => {
+          ws.destroy();
+          reject(err);
+        });
+        ws.on('error', reject);
+        ws.on('finish', resolve);
+        req.pipe(ws);
+      });
+
+      record.receivedBytes = Math.max(record.receivedBytes, offset + chunkBytes);
+      record.updatedAt = Date.now();
+      return sendJson(res, 200, { ok: true, receivedBytes: record.receivedBytes });
+    }
+
+    if (pathname === '/api/cloud/upload/complete' && req.method === 'POST') {
+      if (!CLOUD_MODE) {
+        return sendJson(res, 400, { error: 'Upload endpoint is only active in cloud mode.' });
+      }
+      const body = await readJsonBody(req);
+      const record = cloudUploads.get(String(body.uploadId || ''));
+      if (!record) {
+        return sendJson(res, 404, { error: 'Upload session not found.' });
+      }
+      // Wait briefly if GCS FUSE takes a moment to surface the finalized object
+      let exists = fs.existsSync(record.targetPath);
+      if (!exists && record.strategy === 'gcs') {
+        for (let attempt = 0; attempt < 10 && !exists; attempt++) {
+          await new Promise((r) => setTimeout(r, 300));
+          exists = fs.existsSync(record.targetPath);
+        }
+      }
+      if (!exists) {
+        return sendJson(res, 404, { error: 'Uploaded file was not found on server.' });
+      }
+      const stat = fs.statSync(record.targetPath);
+      record.updatedAt = Date.now();
+      return sendJson(res, 200, {
+        ok: true,
+        path: record.targetPath,
+        filename: record.filename,
+        size: stat.size,
+      });
+    }
+
+    if (pathname === '/api/cloud/upload/cancel' && req.method === 'POST') {
+      if (!CLOUD_MODE) {
+        return sendJson(res, 400, { error: 'Upload endpoint is only active in cloud mode.' });
+      }
+      const body = await readJsonBody(req);
+      const uploadId = String(body.uploadId || '');
+      const record = cloudUploads.get(uploadId);
+      if (record) {
+        cloudUploads.delete(uploadId);
+        try {
+          fs.rmSync(path.join(SESSIONS_DIR, record.sessionId), { recursive: true, force: true });
+        } catch (_) {}
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (pathname.startsWith('/api/cloud/download/') && req.method === 'GET') {
+      const parts = pathname.replace('/api/cloud/download/', '').split('/');
+      if (parts.length !== 2) {
+        res.writeHead(400);
+        return res.end('Invalid download path');
+      }
+      const jobId = decodeURIComponent(parts[0]);
+      const segIdx = parseInt(parts[1], 10);
+      const job = splitJobs.get(jobId);
+      const seg = job && job.segments[segIdx];
+      if (!seg || seg.status !== 'done' || !fs.existsSync(seg.outputPath)) {
+        res.writeHead(404);
+        return res.end('Clip not found or expired');
+      }
+      const stat = fs.statSync(seg.outputPath);
+      const ext = path.extname(seg.outputPath).toLowerCase();
+      const safeName = sanitizeFilename(seg.filename) || `clip_${segIdx + 1}${ext}`;
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Content-Length': stat.size,
+        'Content-Disposition': `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+        'Cache-Control': 'no-store',
+      });
+      return fs.createReadStream(seg.outputPath).pipe(res);
+    }
+
+    if (pathname.startsWith('/api/cloud/download-zip/') && req.method === 'GET') {
+      const jobId = decodeURIComponent(pathname.replace('/api/cloud/download-zip/', ''));
+      const job = splitJobs.get(jobId);
+      if (!job) {
+        res.writeHead(404);
+        return res.end('Split job not found or expired');
+      }
+      const readyFiles = job.segments
+        .filter((s) => s.status === 'done' && fs.existsSync(s.outputPath))
+        .map((s) => ({ name: s.filename, fullPath: s.outputPath }));
+      if (readyFiles.length === 0) {
+        res.writeHead(404);
+        return res.end('No completed clips available');
+      }
+      const baseStem = path.basename(job.sourcePath, path.extname(job.sourcePath));
+      return await streamZipArchive(res, readyFiles, `${baseStem}-clips.zip`);
+    }
+
     if (pathname === '/api/pick-file' && req.method === 'POST') {
+      if (CLOUD_MODE) {
+        return sendJson(res, 400, { error: 'Native file picker is disabled in cloud mode. Please upload a file instead.' });
+      }
       if (process.platform !== 'darwin') {
         return sendJson(res, 400, { error: 'Native picker is currently supported on macOS. Please enter the file path directly.' });
       }
@@ -897,6 +1563,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/pick-folder' && req.method === 'POST') {
+      if (CLOUD_MODE) {
+        return sendJson(res, 400, { error: 'Native folder picker is disabled in cloud mode.' });
+      }
       if (process.platform !== 'darwin') {
         return sendJson(res, 400, { error: 'Native picker is currently supported on macOS. Please enter the folder path directly.' });
       }
@@ -906,6 +1575,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/open-folder' && req.method === 'POST') {
+      if (CLOUD_MODE) {
+        return sendJson(res, 400, { error: 'Opening local folders is disabled in cloud mode.' });
+      }
       const body = await readJsonBody(req);
       const target = body.path ? path.resolve(body.path) : DEFAULT_OUTPUT_DIR;
       fs.mkdirSync(target, { recursive: true });
@@ -940,8 +1612,9 @@ const server = http.createServer(async (req, res) => {
       if (!body.path || !body.hash || !body.duration) {
         return sendJson(res, 400, { error: 'Missing required fields: path, hash, duration' });
       }
+      const allowedPath = resolveAllowedPath(body.path);
       const job = startThumbnailJob(
-        path.resolve(body.path),
+        allowedPath,
         String(body.hash),
         Number(body.duration),
         body.count ? Number(body.count) : null
@@ -983,8 +1656,9 @@ const server = http.createServer(async (req, res) => {
       if (!body.path || !body.hash || !body.duration) {
         return sendJson(res, 400, { error: 'Missing required fields: path, hash, duration' });
       }
+      const allowedPath = resolveAllowedPath(body.path);
       const job = startWaveformJob(
-        path.resolve(body.path),
+        allowedPath,
         String(body.hash),
         Number(body.duration),
         body.hasAudio !== false
@@ -1045,14 +1719,14 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     console.error('[Server Error]', err);
     if (!res.headersSent) {
-      sendJson(res, 500, { error: err.message || 'Internal Server Error' });
+      sendJson(res, err.statusCode || 500, { error: err.message || 'Internal Server Error' });
     }
   }
 });
 
 function startServer(port) {
   server.once('error', (err) => {
-    if (err.code === 'EADDRINUSE') {
+    if (err.code === 'EADDRINUSE' && !CLOUD_MODE) {
       console.log(`Port ${port} is busy, trying ${port + 1}...`);
       startServer(port + 1);
     } else {
@@ -1061,8 +1735,15 @@ function startServer(port) {
   });
   server.listen(port, HOST, () => {
     const url = `http://${HOST}:${port}`;
-    console.log(`\n  Video Splitter is running at: ${url}`);
-    console.log(`  Default output folder:        ${DEFAULT_OUTPUT_DIR}`);
+    console.log(`\n  Video Splitter (${CLOUD_MODE ? 'CLOUD MODE' : 'LOCAL MODE'}) is running at: ${url}`);
+    if (CLOUD_MODE) {
+      console.log(`  Cloud work directory:         ${CLOUD_WORK_DIR}`);
+      console.log(`  Passphrase protection:        ${AUTH_REQUIRED ? 'ENABLED' : 'disabled'}`);
+      console.log(`  GCS direct upload:            ${GCS_DIRECT_UPLOAD ? `ENABLED (${GCS_BUCKET})` : 'chunked via server'}`);
+      console.log(`  Auto-cleanup TTL:             ${SESSION_TTL_HOURS}h`);
+    } else {
+      console.log(`  Default output folder:        ${DEFAULT_OUTPUT_DIR}`);
+    }
     console.log(`  FFmpeg binary:                ${FFMPEG_BIN}\n`);
   });
 }

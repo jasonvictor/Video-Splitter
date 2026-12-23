@@ -1379,3 +1379,79 @@ body.is-resizing-row * {
   gap: 8px;
   margin-top: 8px;
 }
+
+/* Cloud Mode UI */
+.cloud-file-label {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 340px;
+}
+
+.upload-progress-bar {
+  padding: 10px 20px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.upload-progress-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.upload-progress-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.btn-success {
+  background: #16a34a;
+  color: #ffffff;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-success:hover {
+  background: #15803d;
+}
+
+.segment-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.segment-download-link {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.video-container.drop-active {
+  outline: 2px dashed var(--accent);
+  outline-offset: -8px;
+  background: rgba(91, 140, 255, 0.08);
+}
+
+.auth-error {
+  color: var(--danger) !important;
+  font-size: 12px !important;
+  font-weight: 600;
+}

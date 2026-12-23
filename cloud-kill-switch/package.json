@@ -1,0 +1,9 @@
+{
+  "name": "budget-kill-switch",
+  "version": "1.0.0",
+  "description": "Disables Cloud Run public access and unlinks billing when actual spend hits the monthly budget.",
+  "main": "index.js",
+  "dependencies": {
+    "@google-cloud/functions-framework": "^3.4.0"
+  }
+}
