@@ -368,6 +368,8 @@ final class VideoSplitterViewModel {
             }
 
             isLoadingMedia = false
+            // Clear text field focus so playback & splice shortcuts work immediately
+            NSApp.keyWindow?.makeFirstResponder(nil)
             return true
         } catch {
             isLoadingMedia = false

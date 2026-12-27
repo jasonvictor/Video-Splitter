@@ -4,6 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @Bindable var vm: VideoSplitterViewModel
     @State private var keyMonitor: Any?
+    @State private var mouseMonitor: Any?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -42,10 +43,14 @@ struct ContentView: View {
         }
         .frame(minWidth: 960, minHeight: 680)
         .onAppear {
-            installKeyboardMonitor()
+            installInputMonitors()
+            // Prevent macOS from auto-focusing the first TextField on launch so shortcuts work immediately
+            DispatchQueue.main.async {
+                NSApp.keyWindow?.makeFirstResponder(nil)
+            }
         }
         .onDisappear {
-            removeKeyboardMonitor()
+            removeInputMonitors()
         }
     }
 
@@ -199,22 +204,68 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Keyboard Shortcuts
+    // MARK: - Keyboard Shortcuts & Focus Management
 
-    private func installKeyboardMonitor() {
-        removeKeyboardMonitor()
+    private static func isTextInputView(_ view: NSView?) -> Bool {
+        var current = view
+        while let v = current {
+            if let tv = v as? NSTextView, tv.isEditable {
+                return true
+            }
+            if let tf = v as? NSTextField, tf.isEditable {
+                return true
+            }
+            current = v.superview
+        }
+        return false
+    }
+
+    private static func isTextInputResponder(_ responder: NSResponder?) -> Bool {
+        if let tv = responder as? NSTextView {
+            return tv.isEditable
+        }
+        if let tf = responder as? NSTextField {
+            return tf.isEditable
+        }
+        return false
+    }
+
+    private func installInputMonitors() {
+        removeInputMonitors()
+
+        // Clicking anywhere outside an editable text field resigns text focus (matching browser behavior)
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+            guard let window = event.window, !(window is NSPanel) else {
+                return event
+            }
+            if Self.isTextInputResponder(window.firstResponder) {
+                let hitView = window.contentView?.hitTest(event.locationInWindow)
+                if !Self.isTextInputView(hitView) {
+                    window.makeFirstResponder(nil)
+                }
+            }
+            return event
+        }
+
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // Ignore when a modifier like Command or Control is held
+            // Don't intercept keys in Open/Save panels or sheets
+            guard let window = event.window ?? NSApp.keyWindow, !(window is NSPanel) else {
+                return event
+            }
+
+            // Ignore when Command, Control, or Option is held
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if mods.contains(.command) || mods.contains(.control) || mods.contains(.option) {
                 return event
             }
 
-            // Ignore when typing inside any text field / text view
-            if let firstResponder = NSApp.keyWindow?.firstResponder {
-                if firstResponder is NSTextView || firstResponder is NSTextField {
-                    return event
+            // When typing inside an editable text field / text editor, allow Escape to exit focus; otherwise let typing through
+            if Self.isTextInputResponder(window.firstResponder) {
+                if event.keyCode == 53 { // Escape
+                    window.makeFirstResponder(nil)
+                    return nil
                 }
+                return event
             }
 
             guard vm.media != nil else { return event }
@@ -258,10 +309,14 @@ struct ContentView: View {
         }
     }
 
-    private func removeKeyboardMonitor() {
+    private func removeInputMonitors() {
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
+        }
+        if let monitor = mouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMonitor = nil
         }
     }
 }
