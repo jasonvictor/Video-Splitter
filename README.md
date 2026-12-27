@@ -1,6 +1,6 @@
 # Video Splitter
 
-A zero-dependency web application for splitting large video and audio files (any length, including 3+ hour recordings) into sequentially numbered, named clips while preserving the original format. Runs locally on your desktop (default) or hosted on **Google Cloud Run** to share a link with friends.
+A native **macOS** app (SwiftUI + AVFoundation + FFmpeg) and zero-dependency web application for splitting large video and audio files (any length, including 3+ hour recordings) into sequentially numbered, named clips while preserving the original format. Run it as a native Mac app (`Video Splitter.app`), locally in your browser, or hosted on **Google Cloud Run** to share a link with friends.
 
 ## Features
 
@@ -31,10 +31,27 @@ A zero-dependency web application for splitting large video and audio files (any
 
 ## Requirements
 
-- **Local desktop**: **Node.js** (v18+) and **FFmpeg & FFprobe** (e.g. `brew install ffmpeg`)
+- **Native macOS app**: macOS 14+, **FFmpeg & FFprobe** (`brew install ffmpeg`), and Xcode (for building from source)
+- **Local web app**: **Node.js** (v18+) and **FFmpeg & FFprobe** (e.g. `brew install ffmpeg`)
 - **Google Cloud Run**: [Google Cloud CLI (`gcloud`)](https://cloud.google.com/sdk/docs/install) and a Google Cloud project with billing enabled
 
-## How to Run Locally (Desktop Mode)
+## Native macOS App (`Video Splitter.app`)
+
+The native macOS app lives in `macos/` and uses **SwiftUI**, **AVFoundation (`AVPlayer`)** for hardware-accelerated playback (with automatic FFmpeg keyframe preview fallback for `.mkv`/`.avi`/`.webm`), native Finder panels, drag-and-drop media loading, native macOS menus, and 100% compatible Settings JSON import/export with the web app.
+
+### Build & Run
+```bash
+./build-macos-app.sh
+open "Video Splitter.app"
+```
+You can also drag `Video Splitter.app` into `/Applications` and drop video or audio files directly onto the app icon or window.
+
+### Native Menu Shortcuts
+- `⌘O` — Open Media…
+- `⇧⌘I` / `⇧⌘S` — Import / Export Settings JSON…
+- `⇧⌘E` — Split Media
+
+## How to Run Locally (Web Mode)
 
 ### Option 1: Double-click launcher (macOS Finder)
 Double-click `Start Video Splitter.command`. It starts the local server and automatically opens `http://127.0.0.1:3847` in your browser.

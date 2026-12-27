@@ -3,3 +3,5 @@
 output/
 .DS_Store
 node_modules/
+macos/.build/
+Video Splitter.app/
